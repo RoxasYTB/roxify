@@ -69,18 +69,32 @@ pub fn rle0_encode(data: &[u8]) -> Vec<u8> {
 
 pub fn rle0_decode(data: &[u8], expected_len: usize) -> Vec<u8> {
     let mut br = BitReader::new(data);
-    let mut output = Vec::with_capacity(expected_len);
+    // expected_len comes from an archive header: reserve conservatively and
+    // never grow past it, whatever the bitstream claims.
+    let mut output = Vec::with_capacity(expected_len.min(64 * 1024 * 1024));
 
     while output.len() < expected_len {
         if br.read_bit() == 0 {
             let mut leading_zeros = 0u32;
-            while br.read_bit() == 0 { leading_zeros += 1; }
-            let mut n = 1u32;
-            for _ in 0..leading_zeros {
-                n = (n << 1) | br.read_bit() as u32;
+            while br.read_bit() == 0 {
+                leading_zeros += 1;
+                if leading_zeros > 32 {
+                    // Malformed Elias gamma code; pad to expected_len so the
+                    // caller's size check fails instead of looping forever.
+                    output.resize(expected_len, 0);
+                    return output;
+                }
             }
-            let run = n - 1;
-            output.resize(output.len() + run as usize, 0);
+            let mut n = 1u64;
+            for _ in 0..leading_zeros {
+                n = (n << 1) | br.read_bit() as u64;
+            }
+            let run = (n - 1) as usize;
+            let target = output.len().saturating_add(run).min(expected_len);
+            output.resize(target, 0);
+            if run > expected_len {
+                break;
+            }
         } else {
             output.push(br.read_byte());
         }

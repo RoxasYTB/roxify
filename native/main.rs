@@ -61,6 +61,8 @@ enum Commands {
         max_compression: bool,
         #[arg(short, long)]
         passphrase: Option<String>,
+        #[arg(long, value_name = "VAR", help = "Read passphrase from environment variable VAR (keeps it out of argv)")]
+        passphrase_env: Option<String>,
         #[arg(short, long, default_value = "aes")]
         encrypt: String,
         #[arg(short, long)]
@@ -74,6 +76,17 @@ enum Commands {
 
     List {
         input: PathBuf,
+    },
+    /// Validate an archive (decrypt + decompress + structural checks)
+    /// without extracting anything. Prints one JSON object.
+    Verify {
+        input: PathBuf,
+        #[arg(short, long)]
+        passphrase: Option<String>,
+        #[arg(long, value_name = "VAR", help = "Read passphrase from environment variable VAR")]
+        passphrase_env: Option<String>,
+        #[arg(long, value_name = "MB")]
+        ram_budget_mb: Option<u64>,
     },
     Havepassphrase {
         input: PathBuf,
@@ -122,6 +135,8 @@ enum Commands {
         files: Option<String>,
         #[arg(short, long)]
         passphrase: Option<String>,
+        #[arg(long, value_name = "VAR", help = "Read passphrase from environment variable VAR (keeps it out of argv)")]
+        passphrase_env: Option<String>,
 
         #[arg(long, value_name = "FILE")]
         dict: Option<PathBuf>,
@@ -139,6 +154,33 @@ enum Commands {
     Adler32 {
         input: PathBuf,
     },
+}
+
+
+fn resolve_passphrase(
+    passphrase: Option<String>,
+    passphrase_env: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    match (passphrase, passphrase_env) {
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "--passphrase and --passphrase-env are mutually exclusive"
+        )),
+        (Some(pass), None) => {
+            if pass.is_empty() {
+                Err(anyhow::anyhow!("Passphrase must not be empty"))
+            } else {
+                Ok(Some(pass))
+            }
+        }
+        (None, Some(var)) => match std::env::var(&var) {
+            Ok(value) if !value.is_empty() => Ok(Some(value)),
+            _ => Err(anyhow::anyhow!(
+                "--passphrase-env: environment variable {} is unset or empty",
+                var
+            )),
+        },
+        (None, None) => Ok(None),
+    }
 }
 
 fn read_all(path: &PathBuf) -> anyhow::Result<Vec<u8>> {
@@ -432,10 +474,11 @@ fn sanitize_fallback_name(name: &str) -> String {
             _ => out.push(ch),
         }
     }
-    if out.is_empty() {
+    let trimmed = out.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
         "file".to_string()
     } else {
-        out
+        trimmed.to_string()
     }
 }
 
@@ -510,11 +553,13 @@ fn main() -> anyhow::Result<()> {
             level,
             max_compression,
             passphrase,
+            passphrase_env,
             encrypt,
             name,
             dict,
             ram_budget_mb,
         } => {
+            let passphrase = resolve_passphrase(passphrase, passphrase_env)?;
             let level = resolve_encode_level(level, max_compression)?;
             let ram_budget_mb = resolve_ram_budget_mb(ram_budget_mb);
             std::env::set_var("ROX_RAM_BUDGET_MB_EFFECTIVE", ram_budget_mb.to_string());
@@ -592,6 +637,75 @@ fn main() -> anyhow::Result<()> {
                     println!("(rXFL chunk embedded)");
                 }
             }
+        }
+        Commands::Verify { input, passphrase, passphrase_env, ram_budget_mb } => {
+            let passphrase = resolve_passphrase(passphrase, passphrase_env)?;
+            let ram_budget_mb = resolve_ram_budget_mb(ram_budget_mb);
+            std::env::set_var("ROX_RAM_BUDGET_MB_EFFECTIVE", ram_budget_mb.to_string());
+            let file_size = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
+            if file_size > ram_budget_bytes(ram_budget_mb) {
+                return Err(anyhow::anyhow!(
+                    "verify loads the archive in memory ({} MB file > {} MB RAM budget). Increase --ram-budget-mb.",
+                    file_size / MB_U64, ram_budget_mb
+                ));
+            }
+            let buf = read_all(&input)?;
+            let is_png = buf.len() >= 8 && &buf[0..8] == &[137, 80, 78, 71, 13, 10, 26, 10];
+            let encrypted = if is_png {
+                let payload = png_utils::extract_payload_from_png(&buf)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                !payload.is_empty() && matches!(payload[0], 0x01 | 0x02 | 0x03)
+            } else {
+                !buf.is_empty() && matches!(buf[0], 0x01 | 0x02 | 0x03)
+            };
+            let (normalized, name) = if is_png {
+                normalize_png_archive_bytes(&buf, passphrase.as_deref())?
+            } else {
+                let inner = if buf.first() == Some(&0x00) {
+                    buf[1..].to_vec()
+                } else if encrypted {
+                    crate::crypto::try_decrypt(&buf, passphrase.as_deref())?
+                } else {
+                    buf.clone()
+                };
+                let decompressed = if is_zstd_frame(&inner) {
+                    crate::core::zstd_decompress_bytes(&inner, None)
+                        .map_err(|e| anyhow::anyhow!("zstd decompress error: {}", e))?
+                } else {
+                    inner
+                };
+                let stripped = if decompressed.starts_with(b"ROX1") {
+                    decompressed[4..].to_vec()
+                } else {
+                    decompressed
+                };
+                (stripped, None)
+            };
+            let (kind, files, total_bytes) = if archive::is_tar(&normalized) {
+                let list = archive::tar_file_list(&normalized)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let total: u64 = list.iter().map(|(_, size)| *size).sum();
+                ("tar", list.len(), total)
+            } else if normalized.len() >= 4 && matches!(
+                u32::from_be_bytes(normalized[0..4].try_into().unwrap()),
+                0x524f5850 | 0x524f5856 | 0x524f5849
+            ) {
+                let (count, total) = packer::inspect_pack_buffer(&normalized)?;
+                ("pack", count, total)
+            } else {
+                ("file", 1usize, normalized.len() as u64)
+            };
+            println!("{}", serde_json::json!({
+                "ok": true,
+                "input": input.to_string_lossy(),
+                "input_bytes": file_size,
+                "encrypted": encrypted,
+                "kind": kind,
+                "files": files,
+                "total_bytes": total_bytes,
+                "name": name,
+            }));
+            return Ok(());
         }
         Commands::List { input } => {
             let mut file = File::open(&input)?;
@@ -758,11 +872,13 @@ fn main() -> anyhow::Result<()> {
             output,
             files,
             passphrase,
+            passphrase_env,
             dict,
             ram_budget_mb,
             out_rox,
             bwt_ans,
         } => {
+            let passphrase = resolve_passphrase(passphrase, passphrase_env)?;
             let ram_budget_mb = resolve_ram_budget_mb(ram_budget_mb);
             std::env::set_var("ROX_RAM_BUDGET_MB_EFFECTIVE", ram_budget_mb.to_string());
             let file_size = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
@@ -864,6 +980,35 @@ fn main() -> anyhow::Result<()> {
                 };
 
                 let (normalized, fallback_name) = normalize_png_archive_bytes(&buf, passphrase.as_deref())?;
+
+                // `decode archive.png out.txt` writes a file when the
+                // archive holds a single file and the output looks like a
+                // file path (has an extension, is not an existing directory).
+                let output_is_file = requested_files.is_none()
+                    && !out_dir.is_dir()
+                    && out_dir.extension().is_some();
+                if output_is_file {
+                    let single = if normalized.len() >= 4 && matches!(
+                        u32::from_be_bytes(normalized[0..4].try_into().unwrap()),
+                        0x524f5850 | 0x524f5856 | 0x524f5849
+                    ) {
+                        packer::extract_single_file(&normalized)?
+                    } else {
+                        None
+                    };
+                    if let Some((_name, content)) = single {
+                        if let Some(parent) = out_dir.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        write_all(&out_dir, &content)?;
+                        eprintln!("PROGRESS:100:100:done");
+                        println!("Unpacked 1 files");
+                        return Ok(());
+                    }
+                }
+
                 let written = unpack_archive_bytes(
                     normalized,
                     &out_dir,
@@ -920,7 +1065,9 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 } else {
-                    if buf[0] == 0x00u8 {
+                    if buf.is_empty() {
+                        return Err(anyhow::anyhow!("Empty input"));
+                    } else if buf[0] == 0x00u8 {
                         buf[1..].to_vec()
                     } else if buf.starts_with(b"ROX1") {
                         buf[4..].to_vec()
@@ -1143,7 +1290,11 @@ fn main() -> anyhow::Result<()> {
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_else(|| "out.raw".to_string())
                     });
-                    write_all(&dest.join(&fname), &out_bytes)?;
+                    let safe_dest = packer::ensure_safe_dest(
+                        &dest,
+                        std::path::Path::new(&sanitize_fallback_name(&fname)),
+                    )?;
+                    write_all(&safe_dest, &out_bytes)?;
                 } else {
                     write_all(&dest, &out_bytes)?;
                 }

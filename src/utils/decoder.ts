@@ -183,8 +183,13 @@ export async function decodePngToBinary(
     try {
       const decoded = native.nativeZstdDecompress(data);
       decompressed = Buffer.isBuffer(decoded) ? decoded : Buffer.from(decoded);
-    } catch {
-      // Older archives may contain uncompressed data.
+    } catch (e) {
+      // Older archives may contain uncompressed data, but a payload that
+      // carries the zstd magic and fails to decompress is corrupt: surface
+      // the error instead of silently returning compressed bytes as data.
+      const isZstd = data.length >= 4 &&
+        data[0] === 0x28 && data[1] === 0xb5 && data[2] === 0x2f && data[3] === 0xfd;
+      if (isZstd) throw e;
       decompressed = data;
     }
   }

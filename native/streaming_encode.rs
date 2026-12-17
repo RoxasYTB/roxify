@@ -1528,6 +1528,28 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_streaming_decode_rejects_wrong_passphrase_before_extracting() {
+        let src = make_test_dir(4, 8, 4096);
+        let png = src.with_extension("wrongpass.png");
+        let out_dir = src.with_extension("wrongpass_out");
+        let _ = std::fs::remove_file(&png);
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        encode_dir_to_png_encrypted(&src, &png, 3, Some("enc_test"), Some("rightpass"), Some("aes")).unwrap();
+        let err = crate::streaming_decode::streaming_decode_to_dir_encrypted(
+            &png, &out_dir, Some("wrongpass"),
+        ).unwrap_err();
+        assert!(err.contains("HMAC"), "expected HMAC failure, got: {err}");
+        // Nothing may be extracted when authentication fails.
+        let extracted = read_dir_to_map(&out_dir);
+        assert!(extracted.is_empty(), "extracted files despite bad HMAC: {:?}", extracted.keys().collect::<Vec<_>>());
+
+        let _ = std::fs::remove_file(png);
+        let _ = std::fs::remove_dir_all(out_dir);
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    #[test]
     fn end_to_end_pipeline_variable_file_sizes() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

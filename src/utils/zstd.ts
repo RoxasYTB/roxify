@@ -173,12 +173,21 @@ export async function parallelZstdDecompress(
   }
 
   const numChunks = payload.readUInt32BE(4);
+  // Each chunk needs a 4-byte size entry; reject impossible counts up front
+  // instead of reading past the buffer or looping on attacker input.
+  if (numChunks > (payload.length - 8) / 4) {
+    throw new Error(`Invalid zstd chunk count: ${numChunks}`);
+  }
   const chunkSizes: number[] = [];
   let offset = 8;
 
   for (let i = 0; i < numChunks; i++) {
     chunkSizes.push(payload.readUInt32BE(offset));
     offset += 4;
+  }
+  const declaredTotal = chunkSizes.reduce((a, b) => a + b, 0);
+  if (offset + declaredTotal > payload.length) {
+    throw new Error('Truncated zstd chunk payload');
   }
 
   onProgress?.({ phase: 'decompress_start', total: numChunks });

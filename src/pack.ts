@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'fs';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { extname, join, relative, resolve, sep } from 'path';
 
@@ -14,18 +14,43 @@ export interface VFSIndexEntry {
   size: number;
 }
 
-function* collectFilesGenerator(paths: string[]): Generator<string> {
+function* collectFilesGenerator(
+  paths: string[],
+  visitedDirs: Set<string> = new Set(),
+): Generator<string> {
   for (const p of paths) {
     const abs = resolve(p);
     const st = statSync(abs);
     if (st.isFile()) {
       yield abs;
     } else if (st.isDirectory()) {
-      const names = readdirSync(abs);
+      // statSync follows symlinks: without cycle detection a directory
+      // symlink pointing at an ancestor recurses forever.
+      const real = realpathSync(abs);
+      if (visitedDirs.has(real)) {
+        throw new Error(`Directory cycle detected while packing: ${abs}`);
+      }
+      visitedDirs.add(real);
+      const names = readdirSync(abs).sort();
       const childPaths = names.map((n) => join(abs, n));
-      yield* collectFilesGenerator(childPaths);
+      yield* collectFilesGenerator(childPaths, visitedDirs);
+      visitedDirs.delete(real);
     }
   }
+}
+
+/** Relative archive path, rejecting anything that would escape the base. */
+function archiveRelPath(base: string, file: string): string {
+  const rel = relative(base, file).split(sep).join('/');
+  if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('/')) {
+    throw new Error(
+      `Refusing to pack ${file}: path is outside the base directory ${base}`,
+    );
+  }
+  if (Buffer.byteLength(rel, 'utf8') > 0xffff) {
+    throw new Error(`Refusing to pack ${file}: archive name exceeds 65535 bytes`);
+  }
+  return rel;
 }
 
 export function packPathsToParts(
@@ -55,7 +80,8 @@ export function packPathsToParts(
   let readSoFar = 0;
   for (let idx = 0; idx < files.length; idx++) {
     const f = files[idx];
-    const rel = relative(base, f).split(sep).join('/');
+    const rel = archiveRelPath(base, f);
+    if (list.includes(rel)) throw new Error(`Duplicate archive path: ${rel}`);
     const content = readFileSync(f);
     const nameBuf = Buffer.from(rel, 'utf8');
     const nameLen = Buffer.alloc(2);
@@ -70,6 +96,7 @@ export function packPathsToParts(
 
   const header = Buffer.alloc(8);
   header.writeUInt32BE(0x524f5850, 0);
+  if (files.length > 0xffffffff) throw new Error('Too many files to pack');
   header.writeUInt32BE(files.length, 4);
   parts.unshift(header);
   return { parts, list };
@@ -102,8 +129,24 @@ export function unpackBuffer(
 
   if (magic === 0x524f5849) {
     const indexLen = buf.readUInt32BE(4);
+    if (8 + indexLen > buf.length) return null;
     const indexBuf = buf.slice(8, 8 + indexLen);
-    const index: VFSIndexEntry[] = JSON.parse(indexBuf.toString('utf8'));
+    let index: VFSIndexEntry[];
+    try {
+      index = JSON.parse(indexBuf.toString('utf8'));
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(index)) return null;
+    for (const entry of index) {
+      if (
+        !entry || typeof entry.path !== 'string' ||
+        !Number.isSafeInteger(entry.offset) || entry.offset < 0 ||
+        !Number.isSafeInteger(entry.size) || entry.size < 0
+      ) {
+        return null;
+      }
+    }
     const dataStart = 8 + indexLen;
 
     const files: { path: string; buf: Buffer }[] = [];
@@ -115,11 +158,10 @@ export function unpackBuffer(
       const entryStart = dataStart + entry.offset;
 
       let ptr = entryStart;
-      if (ptr + 2 > buf.length) continue;
+      if (ptr < 0 || ptr + 2 > buf.length) continue;
       const nameLen = buf.readUInt16BE(ptr);
-      ptr += 2;
-      ptr += nameLen;
-      ptr += 8;
+      ptr += 2 + nameLen + 8;
+      if (ptr > buf.length) continue;
 
       if (ptr + entry.size > buf.length) continue;
       const content = buf.slice(ptr, ptr + entry.size);
@@ -143,7 +185,7 @@ export function unpackBuffer(
     if (offset + 8 > buf.length) return null;
     const size = buf.readBigUInt64BE(offset);
     offset += 8;
-    if (offset + Number(size) > buf.length) return null;
+    if (size > BigInt(buf.length - offset)) return null;
     const content = buf.slice(offset, offset + Number(size));
     offset += Number(size);
     files.push({ path: name, buf: content });
@@ -191,7 +233,7 @@ export async function packPathsGenerator(
 
   for (const f of files) {
     const st = statSync(f);
-    const rel = relative(base, f).split(sep).join('/');
+    const rel = archiveRelPath(base, f);
     const nameBuf = Buffer.from(rel, 'utf8');
 
     const entrySize = 2 + nameBuf.length + 8 + st.size;
@@ -233,18 +275,14 @@ export async function packPathsGenerator(
       const batchEnd = Math.min(batchStart + BATCH_SIZE, files.length);
       const batchFiles = files.slice(batchStart, batchEnd);
 
-      const contentPromises = batchFiles.map(async (f) => {
-        try {
-          return await readFile(f);
-        } catch (e) {
-          return Buffer.alloc(0);
-        }
-      });
+      // A read error must abort: substituting an empty buffer would emit a
+      // stream whose entry sizes disagree with the published index.
+      const contentPromises = batchFiles.map((f) => readFile(f));
       const contents = await Promise.all(contentPromises);
 
       for (let i = 0; i < batchFiles.length; i++) {
         const f = batchFiles[i];
-        const rel = relative(base, f).split(sep).join('/');
+        const rel = archiveRelPath(base, f);
         const content = contents[i];
 
         const nameBuf = Buffer.from(rel, 'utf8');
@@ -311,7 +349,9 @@ function unpackTar(
       .toString('ascii')
       .replace(/\0+$/, '')
       .trim();
-    const size = parseInt(sizeOctal, 8) || 0;
+    if (sizeOctal && !/^[0-7]+$/.test(sizeOctal)) return null;
+    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    if (!Number.isSafeInteger(size) || size < 0) return null;
 
     const typeFlag = header[156];
 
@@ -325,7 +365,7 @@ function unpackTar(
 
     offset += 512;
 
-    if (typeFlag === 0 || typeFlag === 0x30) {
+    if ((typeFlag === 0 || typeFlag === 0x30) && cleanPath) {
       if (offset + size > buf.length) break;
       const content = buf.slice(offset, offset + size);
 

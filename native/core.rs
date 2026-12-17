@@ -339,18 +339,71 @@ pub fn zstd_compress_parts_with_prefix_profile(
     encoder.finish().map_err(|e| format!("zstd finish error: {}", e))
 }
 
+/// Default ceiling for in-memory decompression. A tiny zstd frame can expand
+/// to gigabytes (decompression bomb), so every in-memory decode is bounded.
+/// Override with ROX_MAX_DECOMPRESSED_MB (0 disables the ceiling, restoring
+/// the historical unbounded behaviour for trusted inputs).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+pub fn max_decompressed_bytes() -> Option<u64> {
+    parse_max_decompressed_mb(std::env::var("ROX_MAX_DECOMPRESSED_MB").ok().as_deref())
+}
+
+fn parse_max_decompressed_mb(value: Option<&str>) -> Option<u64> {
+    match value {
+        None => Some(DEFAULT_MAX_DECOMPRESSED_BYTES),
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(mb) => Some(mb.saturating_mul(1024 * 1024)),
+            Err(_) => Some(DEFAULT_MAX_DECOMPRESSED_BYTES),
+        },
+    }
+}
+
 pub fn zstd_decompress_bytes(buf: &[u8], dict: Option<&[u8]>) -> std::result::Result<Vec<u8>, String> {
+    zstd_decompress_bytes_with_limit(buf, dict, max_decompressed_bytes())
+}
+
+/// Decompress with an explicit output ceiling (`None` = unbounded).
+/// The frame is read through `Read::take(limit + 1)` so a bomb is rejected
+/// after allocating at most `limit + 1` bytes, never its full expansion.
+pub fn zstd_decompress_bytes_with_limit(
+    buf: &[u8],
+    dict: Option<&[u8]>,
+    max_output: Option<u64>,
+) -> std::result::Result<Vec<u8>, String> {
     use std::io::Read;
 
+    // Encoders in this crate emit windowLog <= 30; 31 keeps compatibility
+    // with externally produced frames while still bounding window memory.
     let win = 31u32;
-    let estimated = buf.len().max(4096);
-    let mut out = Vec::with_capacity(estimated);
-    // A byte slice already implements BufRead. Decoder::new would allocate a
-    // BufReader and copy the compressed input through it unnecessarily.
     let mut decoder = zstd::stream::Decoder::with_dictionary(buf, dict.unwrap_or(&[]))
         .map_err(|e| format!("zstd decoder init error: {}", e))?;
     decoder.window_log_max(win).map_err(|e| format!("zstd window_log_max error: {}", e))?;
-    decoder.read_to_end(&mut out).map_err(|e| format!("zstd decompress error: {}", e))?;
+
+    // Preallocate conservatively: compressed size is attacker-controlled and
+    // says nothing about the output size.
+    let reserve_cap = max_output
+        .map(|limit| limit.min(64 * 1024 * 1024) as usize)
+        .unwrap_or(64 * 1024 * 1024);
+    let mut out = Vec::with_capacity(buf.len().clamp(4096, reserve_cap.max(4096)));
+    match max_output {
+        Some(limit) => {
+            let mut limited = decoder.take(limit.saturating_add(1));
+            limited.read_to_end(&mut out)
+                .map_err(|e| format!("zstd decompress error: {}", e))?;
+            if out.len() as u64 > limit {
+                return Err(format!(
+                    "Decompressed size exceeds limit of {} bytes (ROX_MAX_DECOMPRESSED_MB)",
+                    limit
+                ));
+            }
+        }
+        None => {
+            decoder.read_to_end(&mut out)
+                .map_err(|e| format!("zstd decompress error: {}", e))?;
+        }
+    }
     Ok(out)
 }
 
@@ -535,5 +588,33 @@ mod tests {
         let compressed = zstd_compress_bytes(&data, 3, Some(dict)).expect("compress");
         let decompressed = zstd_decompress_bytes(&compressed, Some(dict)).expect("decompress");
         assert_eq!(decompressed, data);
+    }
+
+    #[test]
+    fn test_decompress_limit_rejects_bomb_and_allows_exact_fit() {
+        // 4 MiB of zeros compresses to a few hundred bytes.
+        let data = vec![0u8; 4 * 1024 * 1024];
+        let compressed = zstd_compress_bytes(&data, 3, None).unwrap();
+        assert!(compressed.len() < 64 * 1024);
+        let err = zstd_decompress_bytes_with_limit(&compressed, None, Some(1024 * 1024))
+            .unwrap_err();
+        assert!(err.contains("exceeds limit"), "{err}");
+        let exact = zstd_decompress_bytes_with_limit(
+            &compressed, None, Some(data.len() as u64),
+        ).unwrap();
+        assert_eq!(exact, data);
+        assert_eq!(
+            zstd_decompress_bytes_with_limit(&compressed, None, None).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn test_parse_max_decompressed_mb() {
+        assert_eq!(parse_max_decompressed_mb(None), Some(DEFAULT_MAX_DECOMPRESSED_BYTES));
+        assert_eq!(parse_max_decompressed_mb(Some("0")), None);
+        assert_eq!(parse_max_decompressed_mb(Some(" 512 ")), Some(512 * 1024 * 1024));
+        assert_eq!(parse_max_decompressed_mb(Some("bogus")), Some(DEFAULT_MAX_DECOMPRESSED_BYTES));
+        assert_eq!(parse_max_decompressed_mb(Some("-1")), Some(DEFAULT_MAX_DECOMPRESSED_BYTES));
     }
 }

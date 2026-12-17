@@ -16,6 +16,27 @@ pub struct PngChunk {
     pub data: Vec<u8>,
 }
 
+
+/// Explicit image decode limits. Payloads legitimately exceed the `image`
+/// crate defaults (512 MiB), but `no_limits()` let a crafted PNG header
+/// request unbounded allocation. Defaults stay generous for real archives;
+/// tighten with ROX_MAX_IMAGE_MB / ROX_MAX_IMAGE_DIMENSION.
+pub fn apply_image_limits<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut ImageReader<R>,
+) {
+    let max_alloc_mb = std::env::var("ROX_MAX_IMAGE_MB").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(16 * 1024);
+    let max_dim = std::env::var("ROX_MAX_IMAGE_DIMENSION").ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1_000_000);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc_mb.saturating_mul(1024 * 1024));
+    reader.limits(limits);
+}
+
 fn read_u32_be(data: &[u8]) -> u32 {
     u32::from_be_bytes([data[0], data[1], data[2], data[3]])
 }
@@ -43,11 +64,28 @@ pub fn extract_png_chunks_streaming<R: Read + Seek>(reader: &mut R) -> Result<Ve
         let chunk_type = [header[4], header[5], header[6], header[7]];
         let name = String::from_utf8_lossy(&chunk_type).to_string();
 
+        // PNG chunk lengths are signed 31-bit; metadata chunks (rXFL file
+        // lists included) are additionally capped so a header cannot force
+        // a multi-GB allocation. IDAT is seek-skipped, never allocated.
+        if length > 0x7fff_ffff {
+            return Err(format!("invalid PNG chunk length {}", length));
+        }
         if name == "IDAT" {
             reader.seek(SeekFrom::Current(length as i64 + 4)).map_err(|e| format!("seek: {}", e))?;
         } else {
-            let mut data = vec![0u8; length];
-            reader.read_exact(&mut data).map_err(|e| format!("read chunk {}: {}", name, e))?;
+            const MAX_METADATA_CHUNK: usize = 512 * 1024 * 1024;
+            if length > MAX_METADATA_CHUNK {
+                return Err(format!(
+                    "PNG chunk {} of {} bytes exceeds metadata limit {}",
+                    name, length, MAX_METADATA_CHUNK
+                ));
+            }
+            let mut data = Vec::with_capacity(length.min(64 * 1024 * 1024));
+            let copied = std::io::copy(&mut reader.by_ref().take(length as u64), &mut data)
+                .map_err(|e| format!("read chunk {}: {}", name, e))?;
+            if copied != length as u64 {
+                return Err(format!("truncated PNG chunk {}", name));
+            }
             reader.seek(SeekFrom::Current(4)).map_err(|e| format!("seek crc: {}", e))?;
             chunks.push(PngChunk { name: name.clone(), data });
         }
@@ -73,7 +111,10 @@ pub fn extract_png_chunks(png_data: &[u8]) -> Result<Vec<PngChunk>, String> {
         let length = read_u32_be(&png_data[pos..pos + 4]) as usize;
         let chunk_type = &png_data[pos + 4..pos + 8];
 
-        if pos + 12 + length > png_data.len() {
+        if length > 0x7fff_ffff
+            || pos.checked_add(12).and_then(|p| p.checked_add(length))
+                .is_none_or(|end| end > png_data.len())
+        {
             break;
         }
 
@@ -298,7 +339,7 @@ fn decode_to_rgb(png_data: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = ImageReader::new(Cursor::new(png_data))
         .with_guessed_format()
         .map_err(|e| format!("format guess error: {}", e))?;
-    reader.no_limits();
+    apply_image_limits(&mut reader);
     let img = reader.decode().map_err(|e| format!("image decode error: {}", e))?;
     Ok(img.into_rgb8().into_raw())
 }
@@ -307,7 +348,7 @@ fn decode_to_rgba_grid(png_data: &[u8]) -> Result<(Vec<[u8; 4]>, u32, u32), Stri
     let mut reader = ImageReader::new(Cursor::new(png_data))
         .with_guessed_format()
         .map_err(|e| format!("format guess error: {}", e))?;
-    reader.no_limits();
+    apply_image_limits(&mut reader);
     let img = reader.decode().map_err(|e| format!("image decode error: {}", e))?;
     let rgba = img.into_rgba8();
     let w = rgba.width();
@@ -594,13 +635,8 @@ fn extract_payload_direct(png_data: &[u8]) -> Result<Vec<u8>, String> {
         let compressed = &raw[i + 4..];
         {
 
-            use std::io::Read;
             let try_decode = |data: &[u8]| -> Option<Vec<u8>> {
-                let mut dec = zstd::stream::Decoder::new(std::io::Cursor::new(data)).ok()?;
-                dec.window_log_max(31).ok()?;
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out).ok()?;
-                Some(out)
+                crate::core::zstd_decompress_bytes(data, None).ok()
             };
 
             if let Some(out) = try_decode(compressed) {
@@ -641,9 +677,16 @@ fn extract_payload_from_idat_stream(png_data: &[u8]) -> Result<Vec<u8>, String> 
         let chunk_type = std::str::from_utf8(&chunk_type_bytes).map_err(|e| format!("invalid chunk type: {}", e))?;
 
         if chunk_type == "IDAT" {
-            let mut chunk_data = vec![0u8; chunk_len as usize];
-            cursor.read_exact(&mut chunk_data).map_err(|e| format!("read IDAT data: {}", e))?;
-            idat_data.extend_from_slice(&chunk_data);
+            if chunk_len > 0x7fff_ffff {
+                return Err(format!("invalid IDAT length {}", chunk_len));
+            }
+            let copied = std::io::copy(
+                &mut cursor.by_ref().take(chunk_len as u64),
+                &mut idat_data,
+            ).map_err(|e| format!("read IDAT data: {}", e))?;
+            if copied != chunk_len as u64 {
+                return Err("truncated IDAT chunk".to_string());
+            }
         } else {
             cursor.seek(std::io::SeekFrom::Current(chunk_len as i64 + 4)).map_err(|e| format!("skip chunk: {}", e))?;
         }
@@ -655,7 +698,20 @@ fn extract_payload_from_idat_stream(png_data: &[u8]) -> Result<Vec<u8>, String> 
 
     let mut decoder = flate2::read::ZlibDecoder::new(std::io::Cursor::new(idat_data));
     let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).map_err(|e| format!("zlib decompress: {}", e))?;
+    match crate::core::max_decompressed_bytes() {
+        Some(limit) => {
+            decoder.by_ref().take(limit.saturating_add(1))
+                .read_to_end(&mut decompressed)
+                .map_err(|e| format!("zlib decompress: {}", e))?;
+            if decompressed.len() as u64 > limit {
+                return Err("decompressed IDAT exceeds size limit".to_string());
+            }
+        }
+        None => {
+            decoder.read_to_end(&mut decompressed)
+                .map_err(|e| format!("zlib decompress: {}", e))?;
+        }
+    }
 
     find_payload_in_decompressed_data(&decompressed)
 }

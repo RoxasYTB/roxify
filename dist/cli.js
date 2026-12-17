@@ -4,7 +4,7 @@ import { open } from 'fs/promises';
 import { createRequire } from 'module';
 import { basename, dirname, join, resolve } from 'path';
 import * as cliProgress from './stub-progress.js';
-import { decodeWithRustCLI, encodeWithRustCLI, havepassphraseWithRustCLI, isRustBinaryAvailable, listWithRustCLI, } from './utils/rust-cli-wrapper.js';
+import { decodeWithRustCLI, encodeWithRustCLI, havepassphraseWithRustCLI, isRustBinaryAvailable, listWithRustCLI, verifyWithRustCLI, } from './utils/rust-cli-wrapper.js';
 async function loadJsEngine() {
     const indexMod = await import('./index.js');
     const packMod = await import('./pack.js');
@@ -85,9 +85,12 @@ Commands:
   decode <input> [output]      Decode PNG to original file
   list <input>                 List files in a Rox archive
   havepassphrase <input>       Check whether the archive requires a passphrase
+  verify <input>               Validate archive without extracting (JSON report)
 
 Options:
   -p, --passphrase <pass>   Use passphrase (AES-256-GCM)
+  --passphrase-env <VAR>    Read passphrase from environment variable VAR
+                            (keeps it out of shell history / argv)
   -m, --mode <mode>         Mode: screenshot (default)
   -e, --encrypt <type>      auto|aes|xor|none
   --level <n>               Zstd level 1-22 (fast profile may adaptively cap it)
@@ -141,6 +144,10 @@ function parseArgs(args) {
             }
             else if (key === 'no-compress') {
                 parsed.noCompress = true;
+                i++;
+            }
+            else if (key === 'json') {
+                parsed.json = true;
                 i++;
             }
             else if (key === 'verbose') {
@@ -201,6 +208,18 @@ function parseArgs(args) {
                 else {
                     i++;
                 }
+            }
+            else if (key === 'passphrase-env') {
+                // Read the passphrase from an environment variable so it never
+                // appears in shell history or the process argument list of `rox`.
+                const varName = args[i + 1];
+                const value = varName ? process.env[varName] : undefined;
+                if (!value) {
+                    console.error(`--passphrase-env: environment variable ${varName} is unset or empty`);
+                    process.exit(1);
+                }
+                parsed.passphrase = value;
+                i += 2;
             }
             else if (key === 'dict') {
                 parsed.dict = args[i + 1];
@@ -263,6 +282,15 @@ function parseArgs(args) {
             parsed._.push(arg);
             i++;
         }
+    }
+    if (parsed.encrypt !== undefined &&
+        !['auto', 'aes', 'xor', 'none'].includes(parsed.encrypt)) {
+        console.error(`Invalid --encrypt: ${parsed.encrypt}. Must be auto|aes|xor|none`);
+        process.exit(1);
+    }
+    if (parsed.encrypt === 'none' && parsed.passphrase) {
+        console.error('--encrypt none conflicts with a passphrase; drop one of them');
+        process.exit(1);
     }
     return parsed;
 }
@@ -758,6 +786,51 @@ async function havePassphraseCommand(args) {
         process.exit(1);
     }
 }
+async function verifyCommand(args) {
+    const parsed = parseArgs(args);
+    const [inputPath] = parsed._;
+    if (!inputPath) {
+        console.error('Error: Input file required');
+        console.log('Usage: npx rox verify <input> [--passphrase-env VAR]');
+        process.exit(1);
+    }
+    const resolvedInput = resolve(inputPath);
+    try {
+        let report;
+        if (isRustBinaryAvailable()) {
+            try {
+                const output = await verifyWithRustCLI(resolvedInput, parsed.passphrase);
+                report = JSON.parse(output.trim().split('\n').pop() || '{}');
+            }
+            catch (e) {
+                // Older native binaries lack `verify`; fall through to the JS path
+                // only for that specific failure, never mask a corrupt archive.
+                if (!/unrecognized subcommand|unexpected argument/i.test(e.message || ''))
+                    throw e;
+            }
+        }
+        if (!report) {
+            const js = await loadJsEngine();
+            const result = await js.decodePngToBinary(readFileSync(resolvedInput), { passphrase: parsed.passphrase });
+            const files = result.files || [];
+            report = {
+                ok: true,
+                input: resolvedInput,
+                kind: files.length ? 'pack' : 'file',
+                files: files.length || 1,
+                total_bytes: files.length
+                    ? files.reduce((a, f) => a + f.buf.length, 0)
+                    : (result.buf?.length ?? 0),
+                name: result.meta?.name ?? null,
+            };
+        }
+        console.log(JSON.stringify(report));
+    }
+    catch (err) {
+        console.log(JSON.stringify({ ok: false, input: resolvedInput, error: err.message }));
+        process.exit(1);
+    }
+}
 async function main() {
     const args = process.argv.slice(2);
     if (args.length === 0 || args[0] === 'help' || args[0] === '--help') {
@@ -783,6 +856,9 @@ async function main() {
             break;
         case 'havepassphrase':
             await havePassphraseCommand(commandArgs);
+            break;
+        case 'verify':
+            await verifyCommand(commandArgs);
             break;
         default:
             console.error(`Unknown command: ${command}`);
