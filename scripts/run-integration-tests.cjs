@@ -42,13 +42,8 @@ if (process.env.SKIP_JS_BUILD === '1') {
 if (process.env.SKIP_NATIVE_BUILD === '1') {
   console.log('Skipping native build (SKIP_NATIVE_BUILD=1)');
 } else {
-  console.log('Build native (super-fast)');
-  try {
-    run('npm run build:native:super-fast');
-  } catch (e) {
-    console.warn('super-fast failed, falling back to quick release build');
-    run('npm run build:native:quick-release');
-  }
+  console.log('Build native library');
+  run('cargo build --release --lib');
 
   console.log('Build CLI binary (roxify_native)');
   try {

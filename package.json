@@ -27,12 +27,13 @@
     "build:native:windows": "cargo build --release --lib --target x86_64-pc-windows-msvc",
     "build:all": "npm run build:native && npm run build",
     "postinstall": "node scripts/postinstall.cjs",
-    "prepublishOnly": "npx -p typescript tsc || echo 'TS build skipped'",
+    "prepublishOnly": "npm run build && node scripts/check-pack.mjs && node scripts/check-hardening.mjs",
     "test": "npm run build && node ./test/run-all-tests.cjs",
     "test:pack": "npm run build && node scripts/check-pack.mjs",
     "test:profile": "npm run build && node scripts/check-compression-profile.mjs",
     "test:integration": "node scripts/run-integration-tests.cjs",
-    "cli": "node dist/cli.js"
+    "cli": "node dist/cli.js",
+    "test:hardening": "npm run build && node scripts/check-hardening.mjs"
   },
   "repository": {
     "type": "git",

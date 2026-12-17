@@ -20,19 +20,25 @@ const ENC_XOR: u8 = 0x02;
 const ENC_AES_CTR: u8 = 0x03;
 const PBKDF2_ITERS: u32 = 600_000;
 
-pub fn encrypt_xor(data: &[u8], passphrase: &str) -> Vec<u8> {
+/// Legacy XOR obfuscation (kept for format compatibility; not secure).
+/// An empty passphrase used to panic on `i % key.len()`; reject it instead.
+pub fn encrypt_xor(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(anyhow!("Passphrase required for XOR encryption"));
+    }
     let key = passphrase.as_bytes();
     let mut result = Vec::with_capacity(1 + data.len());
     result.push(ENC_XOR);
-
     for (i, &byte) in data.iter().enumerate() {
         result.push(byte ^ key[i % key.len()]);
     }
-
-    result
+    Ok(result)
 }
 
 pub fn encrypt_aes(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(anyhow!("Passphrase required for AES encryption"));
+    }
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
 
@@ -49,6 +55,7 @@ pub fn encrypt_aes(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let ciphertext = cipher
         .encrypt(nonce, data)
         .map_err(|e| anyhow::anyhow!("Encryption failed: {}", e))?;
+    key.fill(0);
 
     let cipher_len = ciphertext.len();
     if cipher_len < 16 {
@@ -112,8 +119,9 @@ pub fn decrypt_aes(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
 
     let nonce = Nonce::from_slice(iv);
     let decrypted = cipher.decrypt(nonce, combined.as_ref())
-        .map_err(|e| anyhow!("AES decryption failed: {}", e))?;
-    Ok(decrypted)
+        .map_err(|e| anyhow!("AES decryption failed: {}", e));
+    key.fill(0);
+    decrypted
 }
 
 pub fn try_decrypt(buf: &[u8], passphrase: Option<&str>) -> Result<Vec<u8>> {
@@ -143,7 +151,7 @@ pub fn derive_aes_ctr_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
-fn derive_aes_ctr_mac_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
+pub(crate) fn derive_aes_ctr_mac_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     let mut salt_mac = Vec::with_capacity(salt.len() + 4);
     salt_mac.extend_from_slice(salt);
     salt_mac.extend_from_slice(b"\x00MAC");
@@ -160,17 +168,22 @@ pub struct StreamingEncryptor {
 
 impl StreamingEncryptor {
     pub fn new(passphrase: &str) -> Result<Self> {
+        if passphrase.is_empty() {
+            return Err(anyhow!("Passphrase required for AES-CTR encryption"));
+        }
         let mut salt = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut salt);
         let mut iv = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut iv);
 
-        let cipher_key = derive_aes_ctr_key(passphrase, &salt);
-        let mac_key = derive_aes_ctr_mac_key(passphrase, &salt);
+        let mut cipher_key = derive_aes_ctr_key(passphrase, &salt);
+        let mut mac_key = derive_aes_ctr_mac_key(passphrase, &salt);
         let cipher = Aes256Ctr::new_from_slices(&cipher_key, &iv)
             .map_err(|e| anyhow!("AES-CTR init: {}", e))?;
         let mut hmac = <HmacSha256 as Mac>::new_from_slice(&mac_key)
             .map_err(|e| anyhow!("HMAC init: {}", e))?;
+        cipher_key.fill(0);
+        mac_key.fill(0);
 
         let mut header = Vec::with_capacity(1 + 16 + 16);
         header.push(ENC_AES_CTR);
@@ -197,6 +210,37 @@ impl StreamingEncryptor {
     }
 }
 
+
+/// Incremental HMAC verification for streaming AES-CTR payloads. The
+/// streaming decoder must verify authenticity *before* extracting; it
+/// spools ciphertext through this verifier and only then unpacks.
+pub struct StreamingHmacVerifier {
+    hmac: HmacSha256,
+}
+
+impl StreamingHmacVerifier {
+    pub fn new(passphrase: &str, salt: &[u8], header: &[u8]) -> Result<Self> {
+        if passphrase.is_empty() {
+            return Err(anyhow!("Passphrase required for AES-CTR decryption"));
+        }
+        let mut mac_key = derive_aes_ctr_mac_key(passphrase, salt);
+        let mut hmac = <HmacSha256 as Mac>::new_from_slice(&mac_key)
+            .map_err(|e| anyhow!("HMAC init: {}", e))?;
+        mac_key.fill(0);
+        hmac.update(header);
+        Ok(Self { hmac })
+    }
+
+    pub fn update(&mut self, ciphertext: &[u8]) {
+        self.hmac.update(ciphertext);
+    }
+
+    pub fn verify(self, tag: &[u8]) -> Result<()> {
+        self.hmac.verify_slice(tag)
+            .map_err(|_| anyhow!("HMAC verification failed - wrong passphrase or corrupted data"))
+    }
+}
+
 pub fn decrypt_aes_ctr(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     if data.len() < 1 + 16 + 16 + 32 {
         return Err(anyhow!("Invalid AES-CTR payload length"));
@@ -207,20 +251,80 @@ pub fn decrypt_aes_ctr(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let hmac_tag = &data[data.len() - 32..];
     let ciphertext = &data[33..data.len() - 32];
 
-    let cipher_key = derive_aes_ctr_key(passphrase, salt);
-    let mac_key = derive_aes_ctr_mac_key(passphrase, salt);
+    let mut cipher_key = derive_aes_ctr_key(passphrase, salt);
+    let mut mac_key = derive_aes_ctr_mac_key(passphrase, salt);
 
     let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key)
         .map_err(|e| anyhow!("HMAC init: {}", e))?;
     mac.update(header);
     mac.update(ciphertext);
-    mac.verify_slice(hmac_tag)
-        .map_err(|_| anyhow!("HMAC verification failed - wrong passphrase or corrupted data"))?;
+    let verified = mac.verify_slice(hmac_tag)
+        .map_err(|_| anyhow!("HMAC verification failed - wrong passphrase or corrupted data"));
+    mac_key.fill(0);
+    verified?;
 
     let mut decrypted = ciphertext.to_vec();
     let mut cipher = Aes256Ctr::new_from_slices(&cipher_key, iv)
         .map_err(|e| anyhow!("AES-CTR init: {}", e))?;
+    cipher_key.fill(0);
     cipher.apply_keystream(&mut decrypted);
 
     Ok(decrypted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_passphrase_is_rejected_not_panicking() {
+        assert!(encrypt_xor(b"data", "").is_err());
+        assert!(encrypt_aes(b"data", "").is_err());
+        assert!(StreamingEncryptor::new("").is_err());
+    }
+
+    #[test]
+    fn xor_roundtrip_and_flag_dispatch() {
+        let enc = encrypt_xor(b"hello roxify", "pw").unwrap();
+        assert_eq!(enc[0], ENC_XOR);
+        assert_eq!(try_decrypt(&enc, Some("pw")).unwrap(), b"hello roxify");
+        assert!(try_decrypt(&enc, None).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_roundtrip_wrong_pass_and_tamper() {
+        let enc = encrypt_aes(b"secret payload", "correct horse").unwrap();
+        assert_eq!(try_decrypt(&enc, Some("correct horse")).unwrap(), b"secret payload");
+        assert!(try_decrypt(&enc, Some("wrong")).is_err());
+        let mut tampered = enc.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(try_decrypt(&tampered, Some("correct horse")).is_err());
+        // Truncated payloads error instead of panicking on slicing.
+        assert!(try_decrypt(&enc[..20], Some("correct horse")).is_err());
+    }
+
+    #[test]
+    fn aes_ctr_streaming_roundtrip_and_tamper() {
+        let mut enc = StreamingEncryptor::new("pw").unwrap();
+        let mut data = b"streaming secret".to_vec();
+        let header = enc.header.clone();
+        enc.encrypt_chunk(&mut data);
+        let tag = enc.finalize_hmac();
+        let mut payload = header;
+        payload.extend_from_slice(&data);
+        payload.extend_from_slice(&tag);
+        assert_eq!(try_decrypt(&payload, Some("pw")).unwrap(), b"streaming secret");
+        let mut tampered = payload.clone();
+        tampered[40] ^= 1;
+        assert!(try_decrypt(&tampered, Some("pw")).is_err());
+        assert!(try_decrypt(&payload, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn unknown_flag_and_empty_buffer_error() {
+        assert!(try_decrypt(&[], Some("pw")).is_err());
+        assert!(try_decrypt(&[0x7f, 1, 2], Some("pw")).is_err());
+        assert_eq!(try_decrypt(&[ENC_NONE, 9, 8], None).unwrap(), vec![9, 8]);
+    }
 }

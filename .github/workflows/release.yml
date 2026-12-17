@@ -210,6 +210,19 @@ jobs:
           path: release/*
           retention-days: 30
 
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib
+          for f in sorted(pathlib.Path('release').iterdir()):
+              if f.is_file() and not f.name.endswith('.sha256'):
+                  digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                  pathlib.Path(str(f) + '.sha256').write_text(f"{digest}  {f.name}\n")
+                  print(f.name, digest)
+          PY
+
       - name: Upload to GitHub Release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
         shell: bash
@@ -286,6 +299,19 @@ jobs:
           name: release-universal-apple-darwin
           path: release/*
           retention-days: 30
+
+
+      - name: Generate SHA-256 checksums (universal)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib
+          for f in sorted(pathlib.Path('release').iterdir()):
+              if f.is_file() and not f.name.endswith('.sha256'):
+                  digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                  pathlib.Path(str(f) + '.sha256').write_text(f"{digest}  {f.name}\n")
+                  print(f.name, digest)
+          PY
 
       - name: Upload universal binary to GitHub Release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')

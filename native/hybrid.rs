@@ -168,18 +168,32 @@ impl HybridCompressor {
         }
 
         let blocks_count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        let original_size = u64::from_le_bytes([
+        let original_size_u64 = u64::from_le_bytes([
             data[8], data[9], data[10], data[11],
             data[12], data[13], data[14], data[15],
-        ]) as usize;
+        ]);
+        if let Some(limit) = crate::core::max_decompressed_bytes() {
+            if original_size_u64 > limit {
+                return Err(anyhow::anyhow!(
+                    "Declared original size {} exceeds limit {} (ROX_MAX_DECOMPRESSED_MB)",
+                    original_size_u64, limit
+                ));
+            }
+        }
+        let original_size = usize::try_from(original_size_u64)
+            .map_err(|_| anyhow::anyhow!("Declared original size does not fit in memory"))?;
 
-        if data.len() < 16 + blocks_count * 4 {
+        // Checked arithmetic: blocks_count is attacker-controlled.
+        let table_end = blocks_count.checked_mul(4)
+            .and_then(|n| 16usize.checked_add(n))
+            .ok_or_else(|| anyhow::anyhow!("Block count overflow"))?;
+        if data.len() < table_end {
             return Err(anyhow::anyhow!("Truncated block size table"));
         }
 
         if blocks_count == 0 { return Ok(Vec::new()); }
 
-        let mut boff: Vec<(usize, usize)> = Vec::with_capacity(blocks_count);
+        let mut boff: Vec<(usize, usize)> = Vec::with_capacity(blocks_count.min(data.len() / 4 + 1));
         let mut pos = 16 + blocks_count * 4;
         for i in 0..blocks_count {
             let sp = 16 + i * 4;
@@ -199,7 +213,7 @@ impl HybridCompressor {
         let dt = data;
         let bc = blocks_count;
 
-        let mut result = Vec::with_capacity(original_size);
+        let mut result = Vec::with_capacity(original_size.min(64 * 1024 * 1024));
         let mut next_idx = 0usize;
 
         std::thread::scope(|s| {
@@ -411,16 +425,26 @@ fn decompress_block_v2(block: &[u8]) -> Result<Vec<u8>> {
         BLOCK_FLAG_STORE => Ok(block[1..].to_vec()),
         BLOCK_FLAG_ZSTD | BLOCK_FLAG_ZSTD_L19 | BLOCK_FLAG_ZSTD_FULL => {
             if block.len() < 5 { return Err(anyhow::anyhow!("Truncated zstd block")); }
-            let ol = u32::from_le_bytes([block[1], block[2], block[3], block[4]]) as usize;
-            let mut d = zstd::decode_all(&block[5..])?; d.truncate(ol); Ok(d)
+            let ol = u32::from_le_bytes([block[1], block[2], block[3], block[4]]) as u64;
+            let d = crate::core::zstd_decompress_bytes_with_limit(
+                &block[5..], None, Some(ol),
+            ).map_err(|e| anyhow::anyhow!(e))?;
+            if d.len() as u64 != ol {
+                return Err(anyhow::anyhow!("Block size mismatch"));
+            }
+            Ok(d)
         }
         BLOCK_FLAG_BWT => {
             if block.len() < 13 { return Err(anyhow::anyhow!("Truncated BWT block")); }
             let pi = u32::from_le_bytes([block[1], block[2], block[3], block[4]]);
             let ol = u32::from_le_bytes([block[5], block[6], block[7], block[8]]) as usize;
             let rl = u32::from_le_bytes([block[9], block[10], block[11], block[12]]) as usize;
+            if ol > 0 && pi as usize >= ol {
+                return Err(anyhow::anyhow!("Invalid BWT primary index"));
+            }
             let (st, ss) = SymbolStats::deserialize(&block[13..])?;
-            let enc = &block[13 + ss..];
+            let enc = block.get(13 + ss..)
+                .ok_or_else(|| anyhow::anyhow!("Truncated BWT block"))?;
             let rle = rans_decode_block(enc, &st, rl)?;
             let mt = rle0_decode(&rle, ol);
             drop(rle);
@@ -439,8 +463,12 @@ fn decompress_block_v1(block: &[u8]) -> Result<Vec<u8>> {
     let pi = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
     let ol = u32::from_le_bytes([block[4], block[5], block[6], block[7]]) as usize;
     let rl = u32::from_le_bytes([block[8], block[9], block[10], block[11]]) as usize;
+    if ol > 0 && pi as usize >= ol {
+        return Err(anyhow::anyhow!("Invalid BWT primary index"));
+    }
     let (st, ss) = SymbolStats::deserialize(&block[12..])?;
-    let enc = &block[12 + ss..];
+    let enc = block.get(12 + ss..)
+        .ok_or_else(|| anyhow::anyhow!("Truncated BWT block"))?;
     let rle = rans_decode_block(enc, &st, rl)?;
     let mt = rle0_decode(&rle, ol);
     drop(rle);

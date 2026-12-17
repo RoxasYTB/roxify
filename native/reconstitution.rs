@@ -2,11 +2,11 @@ use image::{Rgba, RgbaImage, DynamicImage, ImageReader};
 use std::cmp::min;
 use std::io::Cursor;
 
-fn load_image_no_limits(data: &[u8]) -> Result<DynamicImage, String> {
+fn load_image_with_limits(data: &[u8]) -> Result<DynamicImage, String> {
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| format!("format guess error: {}", e))?;
-    reader.no_limits();
+    crate::png_utils::apply_image_limits(&mut reader);
     reader.decode().map_err(|e| format!("image decode error: {}", e))
 }
 
@@ -83,7 +83,7 @@ fn intra_block_transitions_v(
 }
 
 pub fn crop_and_reconstitute(png_data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_image_no_limits(png_data)?;
+    let img = load_image_with_limits(png_data)?;
     let rgba = img.to_rgba8();
     let width = rgba.width();
     let height = rgba.height();
@@ -395,7 +395,7 @@ pub fn crop_and_reconstitute(png_data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn unstretch_nn(png_data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_image_no_limits(png_data)?;
+    let img = load_image_with_limits(png_data)?;
     let rgba = img.to_rgba8();
     let width = rgba.width() as usize;
     let height = rgba.height() as usize;

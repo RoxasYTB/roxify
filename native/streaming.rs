@@ -36,10 +36,17 @@ pub fn encode_to_png_file_with_profile(
         .map_err(|e| anyhow::anyhow!("Compression failed: {}", e))?;
 
     let encrypted = if let Some(pass) = passphrase {
+        // Unknown modes must fail loudly: silently falling back to AES (or
+        // worse, no encryption) would mislead callers about what happened.
         match encrypt_type.unwrap_or("aes") {
-            "xor" => crate::crypto::encrypt_xor(&compressed, pass),
-            "aes" => crate::crypto::encrypt_aes(&compressed, pass)?,
-            _ => crate::crypto::encrypt_aes(&compressed, pass)?,
+            "xor" => crate::crypto::encrypt_xor(&compressed, pass)?,
+            "aes" | "auto" => crate::crypto::encrypt_aes(&compressed, pass)?,
+            other => {
+                return Err(anyhow::anyhow!(
+                    "Unknown encrypt type {:?} (expected \"aes\" or \"xor\")",
+                    other
+                ))
+            }
         }
     } else {
         crate::crypto::no_encryption_in_place(compressed)

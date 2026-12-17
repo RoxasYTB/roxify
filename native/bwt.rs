@@ -30,6 +30,9 @@ pub fn bwt_decode(bwt_data: &[u8], primary_index: u32) -> Result<Vec<u8>> {
     if bwt_data.is_empty() {
         return Ok(Vec::new());
     }
+    if primary_index as usize >= bwt_data.len() {
+        return Err(anyhow::anyhow!("Invalid BWT primary index"));
+    }
 
     let bwt_obj: Bwt<'static, u8, OwnedBuffer> =
         unsafe { Bwt::from_parts(bwt_data.to_vec(), primary_index as usize) };

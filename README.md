@@ -57,3 +57,38 @@ npm install
 npm run build:native
 npm run build
 ```
+
+## Verify
+
+Validate an archive (decrypt, decompress and structural checks) without
+extracting anything; prints a one-line JSON report and exits non-zero on
+failure:
+
+```bash
+npx rox verify <input.png>
+ROX_PASS='…' npx rox verify <input.png> --passphrase-env ROX_PASS
+```
+
+`--passphrase-env VAR` (encode/decode/verify) reads the passphrase from an
+environment variable so it stays out of shell history and `argv`.
+
+## Safety limits
+
+Archives are treated as untrusted input. Extraction rejects path traversal,
+duplicate/colliding entries, symlinks/hardlinks/devices in tar payloads, and
+refuses to write through pre-planted symlinks. In-memory decompression and
+total extracted size are capped; raise the caps for trusted huge archives:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROX_MAX_DECOMPRESSED_MB` | 8192 | In-memory decompression ceiling (0 = unlimited) |
+| `ROX_MAX_EXTRACT_MB` | 65536 | Total extracted bytes ceiling (0 = unlimited) |
+| `ROX_MAX_ENTRIES` | 10000000 | Archive entry count ceiling (0 = unlimited) |
+| `ROX_MAX_IMAGE_MB` | 16384 | PNG decode allocation ceiling |
+| `ROX_MAX_IMAGE_DIMENSION` | 1000000 | PNG width/height ceiling |
+| `ROXIFY_REQUIRE_CHECKSUM` | unset | `1` = refuse prebuilt binaries without a published `.sha256` |
+| `ROXIFY_BINARY_VERSION` | package version | Explicit prebuilt-binary version override |
+
+Prebuilt binaries downloaded by `postinstall` are pinned to the package
+version (never silently upgraded to the latest release) and verified against
+the release's `.sha256` asset when one is published.

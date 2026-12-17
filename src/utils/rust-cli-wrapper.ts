@@ -157,7 +157,7 @@ export type ProgressCallback = (current: number, total: number, step: string) =>
 
 function spawnRustCLI(
   args: string[],
-  options?: { collectStdout?: boolean; onProgress?: ProgressCallback },
+  options?: { collectStdout?: boolean; onProgress?: ProgressCallback; env?: NodeJS.ProcessEnv },
 ): Promise<string> {
   const cliPath = findRustBinary();
   if (!cliPath) throw new Error('Rust CLI binary not found');
@@ -183,7 +183,7 @@ function spawnRustCLI(
         ? ['pipe', 'pipe', 'pipe']
         : ['pipe', 'inherit', 'pipe'];
       try {
-        proc = spawn(exePath, args, { stdio });
+        proc = spawn(exePath, args, { stdio, env: options?.env ?? process.env });
       } catch (err: any) {
         if (!triedExtract) {
           triedExtract = true;
@@ -308,4 +308,22 @@ export async function listWithRustCLI(inputPath: string): Promise<string> {
 
 export async function havepassphraseWithRustCLI(inputPath: string): Promise<string> {
   return spawnRustCLI(['havepassphrase', inputPath], { collectStdout: true });
+}
+
+/**
+ * Validate an archive with the native `verify` command (no extraction).
+ * The passphrase travels via the child environment, never argv.
+ * Requires a native binary with `verify` support; older binaries error.
+ */
+export async function verifyWithRustCLI(
+  inputPath: string,
+  passphrase?: string,
+): Promise<string> {
+  const args = ['verify', inputPath];
+  const env = { ...process.env };
+  if (passphrase) {
+    env.ROXIFY_PASSPHRASE = passphrase;
+    args.push('--passphrase-env', 'ROXIFY_PASSPHRASE');
+  }
+  return spawnRustCLI(args, { collectStdout: true, env });
 }

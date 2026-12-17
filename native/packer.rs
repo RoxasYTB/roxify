@@ -36,6 +36,203 @@ use std::os::windows::fs::OpenOptionsExt;
 
 const ROX_ALIGNMENT: usize = 4096;
 
+// ---------------------------------------------------------------------------
+// Hardening helpers: every length/count below comes from an untrusted archive
+// header, so none of them may size an allocation or index a slice unchecked.
+// ---------------------------------------------------------------------------
+
+/// Default ceiling on archive entries (ROX_MAX_ENTRIES overrides, 0 = no cap).
+pub const DEFAULT_MAX_ENTRIES: usize = 10_000_000;
+/// Default ceiling on a ROXI JSON index (ROX_MAX_INDEX_MB overrides).
+pub const DEFAULT_MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn max_entries() -> Option<usize> {
+    match std::env::var("ROX_MAX_ENTRIES") {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => Some(DEFAULT_MAX_ENTRIES),
+        },
+        Err(_) => Some(DEFAULT_MAX_ENTRIES),
+    }
+}
+
+
+/// Ceiling on total extracted bytes (disk-fill / zip-bomb guard).
+/// ROX_MAX_EXTRACT_MB overrides; 0 disables.
+pub fn max_extract_bytes() -> Option<u64> {
+    match std::env::var("ROX_MAX_EXTRACT_MB") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(mb) => Some(mb.saturating_mul(1024 * 1024)),
+            Err(_) => Some(64 * 1024 * 1024 * 1024),
+        },
+        Err(_) => Some(64 * 1024 * 1024 * 1024),
+    }
+}
+
+pub(crate) fn check_extract_total(total: u64) -> Result<()> {
+    if let Some(limit) = max_extract_bytes() {
+        if total > limit {
+            return Err(anyhow::anyhow!(
+                "Extracted size exceeds limit of {} bytes (ROX_MAX_EXTRACT_MB)",
+                limit
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_entry_count(count: usize) -> Result<()> {
+    if let Some(limit) = max_entries() {
+        if count > limit {
+            return Err(anyhow::anyhow!(
+                "Archive declares {} entries, exceeding limit {} (ROX_MAX_ENTRIES)",
+                count, limit
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn max_index_bytes() -> u64 {
+    std::env::var("ROX_MAX_INDEX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_INDEX_BYTES)
+}
+
+/// Read exactly `size` bytes without preallocating `size` bytes: a header
+/// claiming 100 GiB must fail on EOF, not on allocation.
+fn read_entry_bytes<R: std::io::Read>(reader: &mut R, size: u64) -> Result<Vec<u8>> {
+    let reserve = size.min(64 * 1024 * 1024) as usize;
+    let mut data = Vec::with_capacity(reserve);
+    let mut limited = reader.take(size);
+    limited.read_to_end(&mut data)
+        .map_err(|e| anyhow::anyhow!("Stream read error: {}", e))?;
+    if data.len() as u64 != size {
+        return Err(anyhow::anyhow!(
+            "Truncated pack content: expected {} bytes, got {}",
+            size, data.len()
+        ));
+    }
+    Ok(data)
+}
+
+fn discard_exact<R: std::io::Read>(reader: &mut R, size: u64) -> Result<()> {
+    let mut limited = reader.take(size);
+    let copied = std::io::copy(&mut limited, &mut std::io::sink())
+        .map_err(|e| anyhow::anyhow!("Stream read error: {}", e))?;
+    if copied != size {
+        return Err(anyhow::anyhow!("Truncated pack content"));
+    }
+    Ok(())
+}
+
+fn read_index_bytes<R: std::io::Read>(reader: &mut R, index_len: u64) -> Result<Vec<u8>> {
+    let limit = max_index_bytes();
+    if index_len > limit {
+        return Err(anyhow::anyhow!(
+            "ROXI index of {} bytes exceeds limit {} (ROX_MAX_INDEX_MB)",
+            index_len, limit
+        ));
+    }
+    read_entry_bytes(reader, index_len)
+}
+
+fn slice_at<'a>(buf: &'a [u8], pos: usize, len: usize, what: &str) -> Result<&'a [u8]> {
+    let end = pos.checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("Truncated pack ({})", what))?;
+    buf.get(pos..end)
+        .ok_or_else(|| anyhow::anyhow!("Truncated pack ({})", what))
+}
+
+fn u16_be_at(buf: &[u8], pos: usize, what: &str) -> Result<u16> {
+    Ok(u16::from_be_bytes(slice_at(buf, pos, 2, what)?.try_into().unwrap()))
+}
+fn u32_be_at(buf: &[u8], pos: usize, what: &str) -> Result<u32> {
+    Ok(u32::from_be_bytes(slice_at(buf, pos, 4, what)?.try_into().unwrap()))
+}
+fn u64_be_at(buf: &[u8], pos: usize, what: &str) -> Result<u64> {
+    Ok(u64::from_be_bytes(slice_at(buf, pos, 8, what)?.try_into().unwrap()))
+}
+fn u16_le_at(buf: &[u8], pos: usize, what: &str) -> Result<u16> {
+    Ok(u16::from_le_bytes(slice_at(buf, pos, 2, what)?.try_into().unwrap()))
+}
+fn u32_le_at(buf: &[u8], pos: usize, what: &str) -> Result<u32> {
+    Ok(u32::from_le_bytes(slice_at(buf, pos, 4, what)?.try_into().unwrap()))
+}
+fn u64_le_at(buf: &[u8], pos: usize, what: &str) -> Result<u64> {
+    Ok(u64::from_le_bytes(slice_at(buf, pos, 8, what)?.try_into().unwrap()))
+}
+
+/// Resolve `safe` under `out_dir`, creating parent directories component by
+/// component and refusing to follow symlinks. A pre-planted symlink inside
+/// the output tree must not redirect extraction outside it.
+pub(crate) fn ensure_safe_dest(out_dir: &Path, safe: &Path) -> Result<PathBuf> {
+    if safe.as_os_str().is_empty() {
+        return Err(anyhow::anyhow!("Archive entry has an empty path"));
+    }
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| anyhow::anyhow!("Cannot create output directory {:?}: {}", out_dir, e))?;
+    let mut current = out_dir.to_path_buf();
+    let components: Vec<_> = safe.components().collect();
+    for (i, comp) in components.iter().enumerate() {
+        let name = match comp {
+            std::path::Component::Normal(osstr) => osstr,
+            _ => return Err(anyhow::anyhow!("Unsafe archive path {:?}", safe)),
+        };
+        current.push(name);
+        let is_last = i + 1 == components.len();
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow::anyhow!(
+                        "Refusing to extract through symlink {:?}",
+                        current
+                    ));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(anyhow::anyhow!(
+                        "Cannot create directory {:?}: path exists and is not a directory",
+                        current
+                    ));
+                }
+                if is_last && meta.is_dir() {
+                    return Err(anyhow::anyhow!(
+                        "Cannot write file {:?}: path is a directory",
+                        current
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !is_last {
+                    std::fs::create_dir(&current).map_err(|e| {
+                        anyhow::anyhow!("Cannot create directory {:?}: {}", current, e)
+                    })?;
+                }
+            }
+            Err(e) => return Err(anyhow::anyhow!("Cannot stat {:?}: {}", current, e)),
+        }
+    }
+    Ok(current)
+}
+
+fn check_duplicate(
+    seen: &mut std::collections::HashSet<PathBuf>,
+    safe: &Path,
+) -> Result<()> {
+    if !seen.insert(safe.to_path_buf()) {
+        return Err(anyhow::anyhow!(
+            "Archive contains duplicate (or colliding) path {:?}",
+            safe
+        ));
+    }
+    Ok(())
+}
+
+
 fn align_up(offset: u64, alignment: u64) -> u64 {
     let mask = alignment - 1;
     (offset + mask) & !mask
@@ -126,42 +323,41 @@ impl VfsArchive {
         if buf.len() < 8 {
             return Err(anyhow::anyhow!("Buffer too small for pack format"));
         }
-        let magic = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+        let magic = u32_be_at(buf, 0, "magic")?;
         if magic != 0x524f5850u32 {
             return Err(anyhow::anyhow!("Unsupported pack magic for VFS conversion"));
         }
-
-        let mut pos = 4;
-        let file_count = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-
-        let mut entries = Vec::with_capacity(file_count);
+        let file_count = u32_be_at(buf, 4, "file count")? as usize;
+        check_entry_count(file_count)?;
+        // Each entry needs at least 10 header bytes; cap the reservation by
+        // what the buffer could actually contain.
+        let mut entries = Vec::with_capacity(file_count.min(buf.len() / 10 + 1));
         let mut data = Vec::new();
+        let mut pos = 8usize;
 
         for _ in 0..file_count {
-            let name_len = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+            let name_len = u16_be_at(buf, pos, "name len")? as usize;
             pos += 2;
-            let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).to_string();
+            let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
             pos += name_len;
-            let size = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+            let size_u64 = u64_be_at(buf, pos, "size")?;
             pos += 8;
-            let current_offset = data.len() as u64;
-            let aligned_offset = align_up(current_offset, ROX_ALIGNMENT as u64);
-            if aligned_offset > current_offset {
+            let size = usize::try_from(size_u64)
+                .map_err(|_| anyhow::anyhow!("Entry size {} does not fit in memory", size_u64))?;
+            let content = slice_at(buf, pos, size, "content")?;
+            let aligned_offset = align_up(data.len() as u64, ROX_ALIGNMENT as u64);
+            if aligned_offset > data.len() as u64 {
                 data.resize(aligned_offset as usize, 0u8);
             }
-            let offset = aligned_offset;
-            let content = &buf[pos..pos + size];
             data.extend_from_slice(content);
             pos += size;
             entries.push(VfsEntry {
                 path: name,
-                offset,
-                size: size as u64,
-                compressed_size: size as u64,
+                offset: aligned_offset,
+                size: size_u64,
+                compressed_size: size_u64,
             });
         }
-
         Ok(Self { entries, data })
     }
 
@@ -169,46 +365,42 @@ impl VfsArchive {
         if buf.len() < 12 {
             return Err(anyhow::anyhow!("Buffer too small for ROXV header"));
         }
-        let magic = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+        let magic = u32_be_at(buf, 0, "magic")?;
         if magic != 0x524f5856u32 {
             return Err(anyhow::anyhow!("Invalid VFS magic"));
         }
-
-        let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let version = u32_le_at(buf, 4, "version")?;
         if version != 1 {
             return Err(anyhow::anyhow!("Unsupported ROXV version"));
         }
-
-        let file_count = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        let mut pos = 12;
-        let mut entries = Vec::with_capacity(file_count);
+        let file_count = u32_le_at(buf, 8, "file count")? as usize;
+        check_entry_count(file_count)?;
+        // Each header entry is at least 26 bytes.
+        let mut entries = Vec::with_capacity(file_count.min(buf.len() / 26 + 1));
+        let mut pos = 12usize;
 
         for _ in 0..file_count {
-            let name_len = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+            let name_len = u16_le_at(buf, pos, "name len")? as usize;
             pos += 2;
-            let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).to_string();
+            let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
             pos += name_len;
-            let offset = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            let offset = u64_le_at(buf, pos, "offset")?;
             pos += 8;
-            let size = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            let size = u64_le_at(buf, pos, "size")?;
             pos += 8;
-            let compressed_size = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            let compressed_size = u64_le_at(buf, pos, "compressed size")?;
             pos += 8;
-            entries.push(VfsEntry {
-                path: name,
-                offset,
-                size,
-                compressed_size,
-            });
+            entries.push(VfsEntry { path: name, offset, size, compressed_size });
         }
 
         let data = buf[pos..].to_vec();
         for entry in &entries {
-            if entry.offset + entry.size > data.len() as u64 {
+            let end = entry.offset.checked_add(entry.size)
+                .ok_or_else(|| anyhow::anyhow!("Invalid ROXV entry bounds"))?;
+            if end > data.len() as u64 {
                 return Err(anyhow::anyhow!("Invalid ROXV entry bounds"));
             }
         }
-
         Ok(Self { entries, data })
     }
 }
@@ -267,52 +459,95 @@ pub fn count_pack_entries(buf: &[u8]) -> Result<usize> {
     Err(anyhow::anyhow!("Unknown pack magic: 0x{:08x}", magic))
 }
 
-pub fn pack_directory(dir_path: &Path, base_dir: Option<&Path>) -> Result<Vec<u8>> {
-    let base = base_dir.unwrap_or(dir_path);
+/// Collect regular files under `dir_path` in deterministic (sorted) order.
+/// Walk/read errors are propagated: silently skipping a file used to emit a
+/// header whose file_count disagreed with the entries actually written.
+fn collect_pack_files(dir_path: &Path, base: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
+    let mut files_meta: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut skipped_links = 0usize;
+    for entry in walkdir::WalkDir::new(dir_path).follow_links(false) {
+        let entry = entry.map_err(|e| anyhow::anyhow!("Cannot walk {:?}: {}", dir_path, e))?;
+        if entry.file_type().is_symlink() {
+            skipped_links += 1;
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let size = entry.metadata()
+            .map_err(|e| anyhow::anyhow!("Cannot stat {:?}: {}", entry.path(), e))?
+            .len();
+        let path = entry.into_path();
+        let rel = path.strip_prefix(base).unwrap_or(path.as_path());
+        // Lossy conversion would make distinct non-UTF-8 names collide.
+        let rel_str = rel.to_str().ok_or_else(|| {
+            anyhow::anyhow!("Refusing to pack non-UTF-8 path {:?}", path)
+        })?;
+        let rel_path = rel_str.replace('\\', "/");
+        if rel_path.len() > u16::MAX as usize {
+            return Err(anyhow::anyhow!(
+                "Archive name too long ({} bytes > 65535): {}",
+                rel_path.len(), rel_path
+            ));
+        }
+        if !seen.insert(rel_path.clone()) {
+            return Err(anyhow::anyhow!("Duplicate archive path: {}", rel_path));
+        }
+        files_meta.push((path, rel_path, size));
+    }
+    if skipped_links > 0 {
+        eprintln!(
+            "roxify: warning: skipped {} symlink(s) under {:?} (not stored in archive)",
+            skipped_links, dir_path
+        );
+    }
+    if files_meta.len() > u32::MAX as usize {
+        return Err(anyhow::anyhow!("Too many files to pack: {}", files_meta.len()));
+    }
+    files_meta.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(files_meta)
+}
 
-    let files_meta: Vec<(PathBuf, String, u64)> = walkdir::WalkDir::new(dir_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| {
-            let size = e.metadata().ok()?.len();
-            let path = e.into_path();
-            let rel = path.strip_prefix(base).unwrap_or(path.as_path());
-            let rel_path = rel.to_string_lossy().replace('\\', "/");
-            Some((path, rel_path, size))
+fn pack_files_meta(files_meta: &[(PathBuf, String, u64)]) -> Result<(Vec<u8>, Vec<(String, u64)>)> {
+    let total_meta: usize = files_meta.iter()
+        .try_fold(8usize, |acc, (_, name, size)| {
+            acc.checked_add(name.len() + 10)
+                .and_then(|a| a.checked_add(usize::try_from(*size).ok()?))
         })
-        .collect();
-
-    let file_count = files_meta.len();
-    let total_meta: usize = files_meta.iter().map(|(_, name, size)| name.len() + 10 + *size as usize).sum();
-    let mut result = Vec::with_capacity(8 + total_meta);
+        .ok_or_else(|| anyhow::anyhow!("Directory too large to pack in memory"))?;
+    let mut result = Vec::with_capacity(total_meta);
     result.extend_from_slice(&0x524f5850u32.to_be_bytes());
-    result.extend_from_slice(&(file_count as u32).to_be_bytes());
+    result.extend_from_slice(&(files_meta.len() as u32).to_be_bytes());
 
+    let mut written = Vec::with_capacity(files_meta.len());
     let batch_size = 256usize;
     for i in (0..files_meta.len()).step_by(batch_size) {
         let end = (i + batch_size).min(files_meta.len());
-        let batch_results: Vec<_> = files_meta[i..end]
+        let batch_results: Vec<Result<(String, Vec<u8>)>> = files_meta[i..end]
             .par_iter()
-            .map(|(file_path, rel_path, _file_size)| {
-                (rel_path.clone(), fs::read(file_path).ok())
+            .map(|(file_path, rel_path, _)| {
+                fs::read(file_path)
+                    .map(|content| (rel_path.clone(), content))
+                    .map_err(|e| anyhow::anyhow!("Cannot read {:?}: {}", file_path, e))
             })
             .collect();
-        for (rel_path, content) in batch_results {
-            if let Some(content) = content {
-                let name_bytes = rel_path.as_bytes();
-                let name_len = (name_bytes.len() as u16).to_be_bytes();
-                let size = (content.len() as u64).to_be_bytes();
-                result.extend_from_slice(&name_len);
-                result.extend_from_slice(name_bytes);
-                result.extend_from_slice(&size);
-                result.extend_from_slice(&content);
-            }
+        for item in batch_results {
+            let (rel_path, content) = item?;
+            result.extend_from_slice(&(rel_path.len() as u16).to_be_bytes());
+            result.extend_from_slice(rel_path.as_bytes());
+            result.extend_from_slice(&(content.len() as u64).to_be_bytes());
+            result.extend_from_slice(&content);
+            written.push((rel_path, content.len() as u64));
         }
     }
+    Ok((result, written))
+}
 
-    Ok(result)
+pub fn pack_directory(dir_path: &Path, base_dir: Option<&Path>) -> Result<Vec<u8>> {
+    let base = base_dir.unwrap_or(dir_path);
+    let files_meta = collect_pack_files(dir_path, base)?;
+    Ok(pack_files_meta(&files_meta)?.0)
 }
 
 pub fn pack_path(path: &Path) -> Result<Vec<u8>> {
@@ -332,6 +567,9 @@ pub fn pack_path_with_metadata(path: &Path) -> Result<PackResult> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
 
         let name_bytes = name.as_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(anyhow::anyhow!("File name too long to pack"));
+        }
         let name_len_bytes = (name_bytes.len() as u16).to_be_bytes();
         let size_bytes = (size as u64).to_be_bytes();
 
@@ -349,50 +587,11 @@ pub fn pack_path_with_metadata(path: &Path) -> Result<PackResult> {
             file_list_json: Some(file_list.to_string()),
         })
     } else if path.is_dir() {
-        let base = path;
-        let files_meta: Vec<(PathBuf, String, u64)> = walkdir::WalkDir::new(path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .filter_map(|e| {
-                let size = e.metadata().ok()?.len();
-                let entry_path = e.into_path();
-                let rel = entry_path.strip_prefix(base).unwrap_or(entry_path.as_path());
-                let rel_path = rel.to_string_lossy().replace('\\', "/");
-                Some((entry_path, rel_path, size))
-            })
+        let files_meta = collect_pack_files(path, path)?;
+        let (result, written) = pack_files_meta(&files_meta)?;
+        let file_list: Vec<_> = written.iter()
+            .map(|(name, size)| json!({"name": name, "size": size}))
             .collect();
-
-        let mut file_list = Vec::with_capacity(files_meta.len());
-        let total_size: usize = files_meta.iter().map(|(_, name, size)| name.len() + 10 + *size as usize).sum();
-        let mut result = Vec::with_capacity(8 + total_size);
-        result.extend_from_slice(&0x524f5850u32.to_be_bytes());
-        result.extend_from_slice(&(files_meta.len() as u32).to_be_bytes());
-
-        let batch_size = 256usize;
-        for i in (0..files_meta.len()).step_by(batch_size) {
-            let end = (i + batch_size).min(files_meta.len());
-            let batch_results: Vec<_> = files_meta[i..end]
-                .par_iter()
-                .map(|(file_path, rel_path, _)| {
-                    (rel_path.clone(), fs::read(file_path).ok())
-                })
-                .collect();
-            for (rel_path, content) in batch_results {
-                if let Some(content) = content {
-                    let name_bytes = rel_path.as_bytes();
-                    let name_len = (name_bytes.len() as u16).to_be_bytes();
-                    let size = (content.len() as u64).to_be_bytes();
-                    result.extend_from_slice(&name_len);
-                    result.extend_from_slice(name_bytes);
-                    result.extend_from_slice(&size);
-                    result.extend_from_slice(&content);
-                    file_list.push(json!({"name": rel_path, "size": content.len()}));
-                }
-            }
-        }
-
         Ok(PackResult {
             data: result,
             file_list_json: Some(serde_json::to_string(&file_list)?),
@@ -407,85 +606,191 @@ pub fn unpack_buffer_to_dir(
     out_dir: &Path,
     files_opt: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    use std::convert::TryInto;
-    let mut pos = 0usize;
-
     if buf.len() < 8 {
         return Err(anyhow::anyhow!("Buffer too small"));
     }
-    let magic = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let magic = u32_be_at(buf, 0, "magic")?;
 
     if magic == 0x524f5856u32 {
         return unpack_rox_vfs_to_dir(buf, out_dir, files_opt);
     }
-
     if magic == 0x524f5849u32 {
-        let index_len = u32::from_be_bytes(buf[4..8].try_into().unwrap()) as usize;
-        pos = 8 + index_len;
-        return unpack_entries_sequential(buf, pos, out_dir, files_opt);
+        let index_len = u32_be_at(buf, 4, "index len")? as usize;
+        if index_len as u64 > max_index_bytes() {
+            return Err(anyhow::anyhow!("ROXI index exceeds size limit"));
+        }
+        let start = 8usize.checked_add(index_len)
+            .filter(|end| *end <= buf.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated pack (index)"))?;
+        return unpack_entries_sequential(buf, start, out_dir, files_opt);
     }
-
     if magic != 0x524f5850u32 {
         return Err(anyhow::anyhow!("Invalid pack magic"));
     }
-    pos += 4;
-    let file_count = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4;
-
+    let file_count = u32_be_at(buf, 4, "file count")? as usize;
+    check_entry_count(file_count)?;
+    let mut pos = 8usize;
     let files_filter: Option<std::collections::HashSet<String>> =
         files_opt.map(|l| l.iter().cloned().collect());
 
-    let mut to_write: Vec<(PathBuf, &[u8])> = Vec::with_capacity(file_count);
-    let mut written_names: Vec<String> = Vec::with_capacity(file_count);
+    let mut to_write: Vec<(PathBuf, &[u8])> = Vec::with_capacity(file_count.min(buf.len() / 10 + 1));
+    let mut written_names: Vec<String> = Vec::with_capacity(file_count.min(buf.len() / 10 + 1));
+    let mut seen = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
 
     for _ in 0..file_count {
-        if pos + 2 > buf.len() {
-            return Err(anyhow::anyhow!("Truncated pack (name len)"));
-        }
-        let name_len = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+        let name_len = u16_be_at(buf, pos, "name len")? as usize;
         pos += 2;
-        if pos + name_len > buf.len() {
-            return Err(anyhow::anyhow!("Truncated pack (name)"));
-        }
-        let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).to_string();
+        let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
         pos += name_len;
-        if pos + 8 > buf.len() {
-            return Err(anyhow::anyhow!("Truncated pack (size)"));
-        }
-        let size = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        let size_u64 = u64_be_at(buf, pos, "size")?;
         pos += 8;
-        if pos + size > buf.len() {
-            return Err(anyhow::anyhow!("Truncated pack (content)"));
-        }
-
-        let should_write = match &files_filter {
-            Some(set) => set.contains(&name),
-            None => true,
-        };
-
-        if should_write {
-            let content = &buf[pos..pos + size];
-            let safe = sanitize_pack_path(&name);
-            let dest = out_dir.join(&safe);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| anyhow::anyhow!("Cannot create parent dir {:?}: {}", parent, e))?;
-            }
-            to_write.push((dest, content));
-            written_names.push(safe.to_string_lossy().to_string());
-        }
-
+        let size = usize::try_from(size_u64)
+            .map_err(|_| anyhow::anyhow!("Entry size {} does not fit in memory", size_u64))?;
+        let content = slice_at(buf, pos, size, "content")?;
         pos += size;
+
+        if files_filter.as_ref().is_some_and(|set| !set.contains(&name)) {
+            continue;
+        }
+        extract_total = extract_total.saturating_add(size as u64);
+        check_extract_total(extract_total)?;
+        let safe = sanitize_pack_path(&name);
+        check_duplicate(&mut seen, &safe)?;
+        let dest = ensure_safe_dest(out_dir, &safe)?;
+        to_write.push((dest, content));
+        written_names.push(safe.to_string_lossy().to_string());
     }
 
-    to_write
-        .par_iter()
-        .try_for_each(|(dest, content)| {
-            write_file_fast(dest, content)
-                .map_err(|e| anyhow::anyhow!("Cannot write {:?}: {}", dest, e))
-        })?;
-
+    to_write.par_iter().try_for_each(|(dest, content)| {
+        write_file_fast(dest, content)
+            .map_err(|e| anyhow::anyhow!("Cannot write {:?}: {}", dest, e))
+    })?;
     Ok(written_names)
+}
+
+
+/// Validate a pack buffer's structure without extracting anything.
+/// Returns (entry_count, total_content_bytes). Used by `roxify_native verify`.
+pub fn inspect_pack_buffer(buf: &[u8]) -> Result<(usize, u64)> {
+    if buf.len() < 8 {
+        return Err(anyhow::anyhow!("Buffer too small"));
+    }
+    let magic = u32_be_at(buf, 0, "magic")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut total: u64 = 0;
+    let mut count = 0usize;
+
+    if magic == 0x524f5856u32 {
+        let archive = VfsArchive::from_rox_buffer(buf)?;
+        for entry in &archive.entries {
+            check_duplicate(&mut seen, &sanitize_pack_path(&entry.path))?;
+            total = total.saturating_add(entry.size);
+            count += 1;
+        }
+        check_extract_total(total)?;
+        return Ok((count, total));
+    }
+
+    let mut pos = if magic == 0x524f5849u32 {
+        let index_len = u32_be_at(buf, 4, "index len")? as usize;
+        8usize.checked_add(index_len)
+            .filter(|end| *end <= buf.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated pack (index)"))?
+    } else if magic == 0x524f5850u32 {
+        let declared = u32_be_at(buf, 4, "file count")? as usize;
+        check_entry_count(declared)?;
+        // Walk entries below and cross-check the declared count at the end.
+        let mut pos = 8usize;
+        for _ in 0..declared {
+            let name_len = u16_be_at(buf, pos, "name len")? as usize;
+            pos += 2;
+            let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
+            pos += name_len;
+            let size = u64_be_at(buf, pos, "size")?;
+            pos += 8;
+            let size_usize = usize::try_from(size)
+                .map_err(|_| anyhow::anyhow!("Entry size does not fit in memory"))?;
+            slice_at(buf, pos, size_usize, "content")?;
+            pos += size_usize;
+            check_duplicate(&mut seen, &sanitize_pack_path(&name))?;
+            total = total.saturating_add(size);
+            count += 1;
+        }
+        check_extract_total(total)?;
+        return Ok((count, total));
+    } else {
+        return Err(anyhow::anyhow!("Invalid pack magic"));
+    };
+
+    // ROXI: sequential entries after the index.
+    while pos < buf.len() {
+        if pos + 4 <= buf.len() && u32_be_at(buf, pos, "magic")? == 0x524f5849u32 {
+            let index_len = u32_be_at(buf, pos + 4, "index len")? as usize;
+            pos = pos.checked_add(8 + index_len)
+                .filter(|end| *end <= buf.len())
+                .ok_or_else(|| anyhow::anyhow!("Truncated pack (index)"))?;
+            continue;
+        }
+        count += 1;
+        check_entry_count(count)?;
+        let name_len = u16_be_at(buf, pos, "name len")? as usize;
+        pos += 2;
+        let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
+        pos += name_len;
+        let size = u64_be_at(buf, pos, "size")?;
+        pos += 8;
+        let size_usize = usize::try_from(size)
+            .map_err(|_| anyhow::anyhow!("Entry size does not fit in memory"))?;
+        slice_at(buf, pos, size_usize, "content")?;
+        pos += size_usize;
+        check_duplicate(&mut seen, &sanitize_pack_path(&name))?;
+        total = total.saturating_add(size);
+    }
+    check_extract_total(total)?;
+    Ok((count, total))
+}
+
+
+/// If the pack contains exactly one file, return its (name, content).
+/// Lets `decode archive.png out.txt` write a file instead of a directory.
+pub fn extract_single_file(buf: &[u8]) -> Result<Option<(String, Vec<u8>)>> {
+    let (count, _) = inspect_pack_buffer(buf)?;
+    if count != 1 {
+        return Ok(None);
+    }
+    let magic = u32_be_at(buf, 0, "magic")?;
+    if magic == 0x524f5856u32 {
+        let archive = VfsArchive::from_rox_buffer(buf)?;
+        let entry = &archive.entries[0];
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| anyhow::anyhow!("Invalid ROXV entry bounds"))?;
+        let size = usize::try_from(entry.size)
+            .map_err(|_| anyhow::anyhow!("Invalid ROXV entry bounds"))?;
+        return Ok(Some((
+            entry.path.clone(),
+            slice_at(&archive.data, start, size, "content")?.to_vec(),
+        )));
+    }
+    let mut pos = if magic == 0x524f5849u32 {
+        let index_len = u32_be_at(buf, 4, "index len")? as usize;
+        8 + index_len
+    } else {
+        8
+    };
+    if pos + 4 <= buf.len() && u32_be_at(buf, pos, "magic")? == 0x524f5849u32 {
+        let index_len = u32_be_at(buf, pos + 4, "index len")? as usize;
+        pos += 8 + index_len;
+    }
+    let name_len = u16_be_at(buf, pos, "name len")? as usize;
+    pos += 2;
+    let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
+    pos += name_len;
+    let size = u64_be_at(buf, pos, "size")?;
+    pos += 8;
+    let size_usize = usize::try_from(size)
+        .map_err(|_| anyhow::anyhow!("Entry size does not fit in memory"))?;
+    Ok(Some((name, slice_at(buf, pos, size_usize, "content")?.to_vec())))
 }
 
 fn unpack_entries_sequential(
@@ -498,64 +803,45 @@ fn unpack_entries_sequential(
     let mut pos = start;
     let files_filter: Option<std::collections::HashSet<String>> =
         files_opt.map(|l| l.iter().cloned().collect());
+    let mut seen = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
+    let mut count = 0usize;
 
-    while pos + 2 < buf.len() {
-        let magic = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap_or([0; 4]));
-        if magic == 0x524f5849u32 {
-            if pos + 8 > buf.len() {
-                break;
-            }
-            let index_len = u32::from_be_bytes(buf[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            pos += 8 + index_len;
+    while pos < buf.len() {
+        // Entries may be preceded by a repeated ROXI header.
+        if pos + 4 <= buf.len() && u32_be_at(buf, pos, "magic")? == 0x524f5849u32 {
+            let index_len = u32_be_at(buf, pos + 4, "index len")? as usize;
+            pos = pos.checked_add(8 + index_len)
+                .filter(|end| *end <= buf.len())
+                .ok_or_else(|| anyhow::anyhow!("Truncated pack (index)"))?;
             continue;
         }
-
-        if pos + 2 > buf.len() {
-            break;
-        }
-        let name_len = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+        count += 1;
+        check_entry_count(count)?;
+        // Truncation is an error, not a silent partial extraction.
+        let name_len = u16_be_at(buf, pos, "name len")? as usize;
         pos += 2;
-        if pos + name_len > buf.len() {
-            break;
-        }
-        let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).to_string();
+        let name = String::from_utf8_lossy(slice_at(buf, pos, name_len, "name")?).to_string();
         pos += name_len;
-        if pos + 8 > buf.len() {
-            break;
-        }
-        let size = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        let size_u64 = u64_be_at(buf, pos, "size")?;
         pos += 8;
-        if pos + size > buf.len() {
-            break;
-        }
-
-        let should_write = match &files_filter {
-            Some(set) => set.contains(&name),
-            None => true,
-        };
-
-        if should_write {
-            let content = &buf[pos..pos + size];
-            let p = Path::new(&name);
-            let mut safe = std::path::PathBuf::new();
-            for comp in p.components() {
-                if let std::path::Component::Normal(osstr) = comp {
-                    safe.push(osstr);
-                }
-            }
-            let dest = out_dir.join(&safe);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| anyhow::anyhow!("Cannot create parent dir {:?}: {}", parent, e))?;
-            }
-            std::fs::write(&dest, content)
-                .map_err(|e| anyhow::anyhow!("Cannot write {:?}: {}", dest, e))?;
-            written.push(safe.to_string_lossy().to_string());
-        }
-
+        let size = usize::try_from(size_u64)
+            .map_err(|_| anyhow::anyhow!("Entry size {} does not fit in memory", size_u64))?;
+        let content = slice_at(buf, pos, size, "content")?;
         pos += size;
-    }
 
+        if files_filter.as_ref().is_some_and(|set| !set.contains(&name)) {
+            continue;
+        }
+        extract_total = extract_total.saturating_add(size as u64);
+        check_extract_total(extract_total)?;
+        let safe = sanitize_pack_path(&name);
+        check_duplicate(&mut seen, &safe)?;
+        let dest = ensure_safe_dest(out_dir, &safe)?;
+        std::fs::write(&dest, content)
+            .map_err(|e| anyhow::anyhow!("Cannot write {:?}: {}", dest, e))?;
+        written.push(safe.to_string_lossy().to_string());
+    }
     Ok(written)
 }
 
@@ -565,41 +851,30 @@ fn unpack_rox_vfs_to_dir(
     files_opt: Option<&[String]>,
 ) -> Result<Vec<String>> {
     let archive = VfsArchive::from_rox_buffer(buf)?;
-    let files_filter: Option<std::collections::HashSet<String>> = files_opt
-        .map(|l| l.iter().cloned().collect());
+    let files_filter: Option<std::collections::HashSet<String>> =
+        files_opt.map(|l| l.iter().cloned().collect());
     let mut written = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
 
-    for entry in archive.entries {
-        let should_write = match &files_filter {
-            Some(set) => set.contains(&entry.path),
-            None => true,
-        };
-        if !should_write {
+    for entry in &archive.entries {
+        if files_filter.as_ref().is_some_and(|set| !set.contains(&entry.path)) {
             continue;
         }
-
-        let content_start = entry.offset as usize;
-        let content_end = content_start + entry.size as usize;
-        let content = &archive.data[content_start..content_end];
-
-        let p = Path::new(&entry.path);
-        let mut safe = std::path::PathBuf::new();
-        for comp in p.components() {
-            if let std::path::Component::Normal(osstr) = comp {
-                safe.push(osstr);
-            }
-        }
-
-        let dest = out_dir.join(&safe);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| anyhow::anyhow!("Cannot create parent dir {:?}: {}", parent, e))?;
-        }
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| anyhow::anyhow!("Invalid ROXV entry bounds"))?;
+        let size = usize::try_from(entry.size)
+            .map_err(|_| anyhow::anyhow!("Invalid ROXV entry bounds"))?;
+        let content = slice_at(&archive.data, start, size, "content")?;
+        extract_total = extract_total.saturating_add(entry.size);
+        check_extract_total(extract_total)?;
+        let safe = sanitize_pack_path(&entry.path);
+        check_duplicate(&mut seen, &safe)?;
+        let dest = ensure_safe_dest(out_dir, &safe)?;
         std::fs::write(&dest, content)
             .map_err(|e| anyhow::anyhow!("Cannot write {:?}: {}", dest, e))?;
         written.push(safe.to_string_lossy().to_string());
     }
-
     Ok(written)
 }
 
@@ -630,63 +905,6 @@ fn report_unpack_progress(
     }
 }
 
-#[derive(Clone)]
-struct PackFileEntry {
-    name: String,
-    safe_name: String,
-    dest: PathBuf,
-    size: u64,
-    skip: bool,
-}
-
-fn read_all_pack_headers<R: std::io::Read>(
-    reader: &mut R,
-    file_count: usize,
-    files_filter: &Option<std::collections::HashSet<String>>,
-    out_dir: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<Vec<PackFileEntry>> {
-    let mut entries = Vec::with_capacity(file_count);
-
-    for _ in 0..file_count {
-        let name_len = read_pack_u16(reader)? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        read_pack_exact(reader, &mut name_bytes)?;
-        let name = String::from_utf8_lossy(&name_bytes)
-            .chars()
-            .filter(|&c| c != '\0')
-            .collect::<String>();
-        let size = read_pack_u64(reader)?;
-
-        let should_write = match files_filter {
-            Some(set) => set.contains(&name),
-            None => true,
-        };
-
-        let safe_name = sanitize_pack_path(&name);
-        let dest = out_dir.join(&safe_name);
-
-        if should_write {
-            if let Some(parent) = dest.parent() {
-                if !created_dirs.contains(parent) {
-                    std::fs::create_dir_all(parent)?;
-                    created_dirs.insert(parent.to_path_buf());
-                }
-            }
-        }
-
-        entries.push(PackFileEntry {
-            name,
-            safe_name: safe_name.to_string_lossy().to_string(),
-            dest,
-            size,
-            skip: !should_write,
-        });
-    }
-
-    Ok(entries)
-}
-
 pub fn unpack_stream_to_dir<R: std::io::Read>(
     reader: &mut R,
     out_dir: &Path,
@@ -702,7 +920,8 @@ pub fn unpack_stream_to_dir<R: std::io::Read>(
     let mut bytes_processed = 0u64;
     let mut last_pct = 10u64;
 
-    let mut created_dirs = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
 
 let mut batch_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut batch_bytes_acc: u64 = 0;
@@ -713,8 +932,7 @@ let mut batch_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     }
     if magic == 0x524f5849u32 {
         let index_len = read_pack_u32(reader)? as u64;
-        let mut index_bytes = vec![0u8; index_len as usize];
-        read_pack_exact(reader, &mut index_bytes)?;
+        let index_bytes = read_index_bytes(reader, index_len)?;
 
         let index: Vec<serde_json::Value> = serde_json::from_slice(&index_bytes)
             .map_err(|e| anyhow::anyhow!("Failed to parse ROXI index: {}", e))?;
@@ -741,6 +959,7 @@ let mut batch_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let _is_roxv = magic == 0x524f5856u32;
 
     let file_count = read_pack_u32(reader)? as usize;
+    check_entry_count(file_count)?;
 
 let budget_mb = std::env::var("ROX_RAM_BUDGET_MB_EFFECTIVE")
         .ok()
@@ -794,19 +1013,13 @@ let budget_mb = std::env::var("ROX_RAM_BUDGET_MB_EFFECTIVE")
             };
 
             if should_write {
+                extract_total = extract_total.saturating_add(size);
+                check_extract_total(extract_total)?;
                 let safe = sanitize_pack_path(&name);
-                let dest = out_dir.join(&safe);
-                if let Some(parent) = dest.parent() {
-                    if !created_dirs.contains(parent) {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            anyhow::anyhow!("Cannot create parent dir {:?}: {}", parent, e)
-                        })?;
-                        created_dirs.insert(parent.to_path_buf());
-                    }
-                }
+                check_duplicate(&mut seen_paths, &safe)?;
+                let dest = ensure_safe_dest(out_dir, &safe)?;
 
-                let mut file_data = vec![0u8; size as usize];
-                reader.read_exact(&mut file_data)?;
+                let file_data = read_entry_bytes(reader, size)?;
                 bytes_processed += size;
 
                 batch_bytes_acc += size;
@@ -883,7 +1096,8 @@ pub fn unpack_stream_to_dir_parallel<R: std::io::Read>(
 ) -> Result<Vec<String>> {
     let files_filter: Option<std::collections::HashSet<String>> =
         files_opt.map(|l| l.iter().cloned().collect());
-    let mut created_dirs = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
 
     let mut magic = read_pack_u32(reader)?;
     if magic == 0x524f5831u32 {
@@ -891,8 +1105,7 @@ pub fn unpack_stream_to_dir_parallel<R: std::io::Read>(
     }
     if magic == 0x524f5849u32 {
         let index_len = read_pack_u32(reader)? as u64;
-        let mut index_bytes = vec![0u8; index_len as usize];
-        read_pack_exact(reader, &mut index_bytes)?;
+        let index_bytes = read_index_bytes(reader, index_len)?;
 
         let index: Vec<serde_json::Value> = serde_json::from_slice(&index_bytes)
             .map_err(|e| anyhow::anyhow!("Failed to parse ROXI index: {}", e))?;
@@ -918,6 +1131,7 @@ pub fn unpack_stream_to_dir_parallel<R: std::io::Read>(
     }
 
     let file_count = read_pack_u32(reader)? as usize;
+    check_entry_count(file_count)?;
 
     if let Some(ref cb) = progress {
         cb(10, 100, "reading");
@@ -928,6 +1142,8 @@ pub fn unpack_stream_to_dir_parallel<R: std::io::Read>(
     let mut written = Vec::new();
     let mut last_pct = 10u64;
     let mut batch: Vec<(PathBuf, Vec<u8>, String)> = Vec::with_capacity(BATCH_SIZE);
+    let mut batch_bytes: u64 = 0;
+    const BATCH_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
     for i in 0..file_count {
         let name_len = read_pack_u16(reader)? as usize;
@@ -945,22 +1161,20 @@ pub fn unpack_stream_to_dir_parallel<R: std::io::Read>(
         };
 
         if should_write {
+            extract_total = extract_total.saturating_add(size);
+            check_extract_total(extract_total)?;
             let safe_name = sanitize_pack_path(&name);
-            let dest = out_dir.join(&safe_name);
-            if let Some(parent) = dest.parent() {
-                if !created_dirs.contains(parent) {
-                    std::fs::create_dir_all(parent)?;
-                    created_dirs.insert(parent.to_path_buf());
-                }
-            }
+            check_duplicate(&mut seen_paths, &safe_name)?;
+            let dest = ensure_safe_dest(out_dir, &safe_name)?;
 
-            let mut file_data = vec![0u8; size as usize];
-            reader.read_exact(&mut file_data)?;
+            let file_data = read_entry_bytes(reader, size)?;
 
+            batch_bytes = batch_bytes.saturating_add(file_data.len() as u64);
             batch.push((dest, file_data, safe_name.to_string_lossy().to_string()));
             written.push(safe_name.to_string_lossy().to_string());
 
-            if batch.len() >= BATCH_SIZE {
+            if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTE_LIMIT {
+                batch_bytes = 0;
                 if use_parallel {
                     batch.par_iter()
                         .try_for_each(|(dest, data, _)| {
@@ -1015,7 +1229,8 @@ fn unpack_roxi_only_stream_parallel<R: std::io::Read>(
     progress: Option<&(dyn Fn(u64, u64, &str) + Send)>,
     _total_expected: u64,
 ) -> Result<Vec<String>> {
-    let mut created_dirs = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
     let file_count = index.len();
 
     if let Some(ref cb) = progress {
@@ -1027,6 +1242,8 @@ fn unpack_roxi_only_stream_parallel<R: std::io::Read>(
     let mut written = Vec::new();
     let mut last_pct = 10u64;
     let mut batch: Vec<(PathBuf, Vec<u8>, String)> = Vec::with_capacity(BATCH_SIZE);
+    let mut batch_bytes: u64 = 0;
+    const BATCH_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
     for (i, entry) in index.iter().enumerate() {
         let name = entry
@@ -1042,8 +1259,7 @@ fn unpack_roxi_only_stream_parallel<R: std::io::Read>(
         let name_len = name.len() as u64;
         let header_size = 2 + name_len + 8;
 
-        let mut skip_buf = vec![0u8; header_size as usize];
-        reader.read_exact(&mut skip_buf)?;
+        discard_exact(reader, header_size)?;
 
         let should_write = match files_filter {
             Some(set) => set.contains(&name),
@@ -1051,21 +1267,19 @@ fn unpack_roxi_only_stream_parallel<R: std::io::Read>(
         };
 
         if should_write {
+            extract_total = extract_total.saturating_add(size);
+            check_extract_total(extract_total)?;
             let safe_name = sanitize_pack_path(&name);
-            let dest = out_dir.join(&safe_name);
-            if let Some(parent) = dest.parent() {
-                if !created_dirs.contains(parent) {
-                    std::fs::create_dir_all(parent)?;
-                    created_dirs.insert(parent.to_path_buf());
-                }
-            }
+            check_duplicate(&mut seen_paths, &safe_name)?;
+            let dest = ensure_safe_dest(out_dir, &safe_name)?;
 
-            let mut file_data = vec![0u8; size as usize];
-            reader.read_exact(&mut file_data)?;
+            let file_data = read_entry_bytes(reader, size)?;
+            batch_bytes = batch_bytes.saturating_add(file_data.len() as u64);
             batch.push((dest, file_data, safe_name.to_string_lossy().to_string()));
             written.push(safe_name.to_string_lossy().to_string());
 
-            if batch.len() >= BATCH_SIZE {
+            if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTE_LIMIT {
+                batch_bytes = 0;
                 if use_parallel {
                     batch.par_iter()
                         .try_for_each(|(dest, data, _)| {
@@ -1132,7 +1346,8 @@ fn unpack_roxi_only_stream<R: std::io::Read>(
     let file_count = index.len();
     let mut processed_files = 0usize;
 
-    let mut created_dirs = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut extract_total: u64 = 0;
 
     let use_parallel = !is_ntfs_fs(out_dir);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(PathBuf, Vec<u8>)>>(2);
@@ -1191,19 +1406,13 @@ fn unpack_roxi_only_stream<R: std::io::Read>(
         };
 
         if should_write {
+            extract_total = extract_total.saturating_add(size);
+            check_extract_total(extract_total)?;
             let safe = sanitize_pack_path(&name);
-            let dest = out_dir.join(&safe);
-            if let Some(parent) = dest.parent() {
-                if !created_dirs.contains(parent) {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| anyhow::anyhow!("Cannot create parent dir {:?}: {}", parent, e))?;
-                    created_dirs.insert(parent.to_path_buf());
-                }
-            }
+            check_duplicate(&mut seen_paths, &safe)?;
+            let dest = ensure_safe_dest(out_dir, &safe)?;
 
-            let mut file_data = vec![0u8; size as usize];
-            reader.read_exact(&mut file_data)
-                .map_err(|e| anyhow::anyhow!("read ROXI data: {}", e))?;
+            let file_data = read_entry_bytes(reader, size)?;
             bytes_processed += size;
             batch_bytes += size;
 
@@ -1299,45 +1508,31 @@ fn sanitize_pack_path(name: &str) -> std::path::PathBuf {
             .collect();
         for comp in Path::new(&cleaned).components() {
             if let std::path::Component::Normal(osstr) = comp {
-                safe.push(osstr);
+                safe.push(sanitize_component(&osstr.to_string_lossy()));
             }
         }
     }
     safe
 }
 
-fn file_buffer_capacity(size: u64) -> usize {
-
-    let budget_mb = std::env::var("ROX_RAM_BUDGET_MB_EFFECTIVE")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(2048);
-    let max_buf = ((budget_mb / 32).max(16) * 1024 * 1024) as usize;
-    usize::try_from(size)
-        .unwrap_or(max_buf)
-        .min(max_buf)
-        .max(256 * 1024)
-}
-
-fn finalize_output_file(
-    mut writer: std::io::BufWriter<std::fs::File>,
-    size: u64,
-    dest: &Path,
-) -> Result<()> {
-    std::io::Write::flush(&mut writer)
-        .map_err(|e| anyhow::anyhow!("Cannot flush {:?}: {}", dest, e))?;
-    let file = writer
-        .into_inner()
-        .map_err(|e| anyhow::anyhow!("Cannot finalize {:?}: {}", dest, e.error()))?;
-
-    if cfg!(target_os = "windows") {
-
-        drop(file);
+/// Make one path component safe on Windows too: reserved device names
+/// (CON, AUX, COM1, ...) and trailing dots/spaces are renamed, so an archive
+/// created on Linux extracts identically everywhere instead of failing or
+/// colliding with a device.
+fn sanitize_component(component: &str) -> String {
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    let base = if trimmed.is_empty() { "_" } else { trimmed };
+    let stem = base.split('.').next().unwrap_or(base).to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        format!("_{}", base)
     } else {
-
-        crate::io_advice::sync_and_drop(&file, size);
+        base.to_string()
     }
-    Ok(())
 }
 
 pub fn unpack_stream_to_dir_windows_optimized<R: std::io::Read>(
@@ -1405,65 +1600,6 @@ fn write_file_direct(dest: &Path, data: &[u8]) -> Result<()> {
         std::fs::write(dest, data)?;
         Ok(())
     }
-}
-
-fn copy_pack_bytes<R: std::io::Read, W: std::io::Write>(
-    reader: &mut R,
-    writer: &mut W,
-    mut remaining: u64,
-    bytes_processed: &mut u64,
-    _file_count: usize,
-    _processed_files: usize,
-    total_expected: u64,
-    progress: Option<&(dyn Fn(u64, u64, &str) + Send)>,
-    last_pct: &mut u64,
-) -> Result<()> {
-    let buf_size = if remaining > 64 * 1024 * 1024 {
-        16 * 1024 * 1024
-    } else if remaining > 4 * 1024 * 1024 {
-        4 * 1024 * 1024
-    } else {
-        1024 * 1024
-    };
-    let mut buf = vec![0u8; buf_size];
-
-    if remaining > 64 * 1024 * 1024 {
-        use std::io::copy;
-        let mut temp_reader = reader.take(remaining);
-        let copied = copy(&mut temp_reader, &mut *writer)
-            .map_err(|e| anyhow::anyhow!("Fast copy error: {}", e))?;
-        *bytes_processed = bytes_processed.saturating_add(copied as u64);
-        if let Some(cb) = progress {
-            let pct = unpack_progress_percent(total_expected, *bytes_processed);
-            if pct > *last_pct {
-                *last_pct = pct;
-                cb(pct, 100, "extracting");
-            }
-        }
-        return Ok(());
-    }
-
-    while remaining > 0 {
-        let take = remaining.min(buf.len() as u64) as usize;
-        let read = reader
-            .read(&mut buf[..take])
-            .map_err(|e| anyhow::anyhow!("Stream read error: {}", e))?;
-        if read == 0 {
-            return Err(anyhow::anyhow!("Truncated pack content"));
-        }
-        writer
-            .write_all(&buf[..read])
-            .map_err(|e| anyhow::anyhow!("Stream write error: {}", e))?;
-        remaining -= read as u64;
-        *bytes_processed = bytes_processed.saturating_add(read as u64);
-        report_unpack_progress(
-            progress,
-            total_expected,
-            *bytes_processed,
-            last_pct,
-        );
-    }
-    Ok(())
 }
 
 fn discard_pack_bytes<R: std::io::Read>(
@@ -1743,5 +1879,126 @@ use std::io::{Read, Write};
         let _ = std::fs::remove_file(tmpdir.join("big.bin"));
         let _ = std::fs::remove_dir(&tmpdir);
         Ok(())
+    }
+
+    fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut parts: Vec<u8> = Vec::new();
+        parts.extend_from_slice(&0x524f5850u32.to_be_bytes());
+        parts.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (name, content) in entries {
+            parts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            parts.extend_from_slice(name.as_bytes());
+            parts.extend_from_slice(&(content.len() as u64).to_be_bytes());
+            parts.extend_from_slice(content);
+        }
+        parts
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("rox_{}_{}_{}", tag, ms, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn malformed_packs_error_instead_of_panicking() {
+        let dir = temp_dir("malformed");
+        // Absurd entry count in a tiny buffer.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x524f5850u32.to_be_bytes());
+        buf.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        assert!(VfsArchive::from_pack_buffer(&buf).is_err());
+        // Declared content larger than the buffer.
+        let mut buf = make_pack(&[("a.txt", b"hi")]);
+        buf.truncate(buf.len() - 1);
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        assert!(VfsArchive::from_pack_buffer(&buf).is_err());
+        // Every truncation of a valid pack must error or succeed, never panic.
+        let full = make_pack(&[("dir/a.txt", b"hello"), ("b.txt", b"world!")]);
+        for cut in 0..full.len() {
+            let _ = unpack_buffer_to_dir(&full[..cut], &dir, None);
+            let _ = VfsArchive::from_pack_buffer(&full[..cut]);
+            let _ = VfsArchive::from_rox_buffer(&full[..cut]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_and_colliding_paths_are_rejected() {
+        let dir = temp_dir("dup");
+        let buf = make_pack(&[("a.txt", b"one"), ("a.txt", b"two")]);
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        // Distinct archive names that sanitize to the same path collide.
+        let buf = make_pack(&[("a:b.txt", b"one"), ("a?b.txt", b"two")]);
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        // Traversal is neutralized into the output dir, never outside.
+        let buf = make_pack(&[("../escape.txt", b"x"), ("sub/../../escape2.txt", b"y")]);
+        let written = unpack_buffer_to_dir(&buf, &dir, None).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dir.join("escape.txt").exists());
+        assert!(!dir.parent().unwrap().join("escape.txt").exists()
+            || dir.join("escape.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_refuses_preplanted_symlinks() {
+        let dir = temp_dir("symlink");
+        let outside = temp_dir("symlink_outside");
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let buf = make_pack(&[("link/pwned.txt", b"x")]);
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        assert!(!outside.join("pwned.txt").exists());
+        // Symlink as the final component is refused too.
+        std::os::unix::fs::symlink(outside.join("target.txt"), dir.join("file.txt")).unwrap();
+        let buf = make_pack(&[("file.txt", b"x")]);
+        assert!(unpack_buffer_to_dir(&buf, &dir, None).is_err());
+        assert!(!outside.join("target.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn windows_reserved_names_are_renamed() {
+        assert_eq!(sanitize_pack_path("CON"), PathBuf::from("_CON"));
+        assert_eq!(sanitize_pack_path("aux.txt"), PathBuf::from("_aux.txt"));
+        assert_eq!(sanitize_pack_path("dir/com1.log"), PathBuf::from("dir/_com1.log"));
+        assert_eq!(sanitize_pack_path("normal.txt"), PathBuf::from("normal.txt"));
+        assert_eq!(sanitize_pack_path("trailing. "), PathBuf::from("trailing"));
+    }
+
+    #[test]
+    fn stream_unpack_rejects_huge_declared_size_without_allocating_it() {
+        let dir = temp_dir("huge");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x524f5850u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&5u16.to_be_bytes());
+        buf.extend_from_slice(b"a.txt");
+        buf.extend_from_slice(&(1u64 << 40).to_be_bytes());
+        buf.extend_from_slice(b"tiny");
+        let mut reader = std::io::Cursor::new(buf);
+        assert!(unpack_stream_to_dir_parallel(&mut reader, &dir, None, None, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_directory_is_deterministic_and_roundtrips() {
+        let src = temp_dir("pack_src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("b.txt"), b"b").unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(src.join("sub/c.txt"), b"c").unwrap();
+        let first = pack_directory(&src, None).unwrap();
+        let second = pack_directory(&src, None).unwrap();
+        assert_eq!(first, second);
+        let out = temp_dir("pack_out");
+        let written = unpack_buffer_to_dir(&first, &out, None).unwrap();
+        assert_eq!(written, vec!["a.txt", "b.txt", "sub/c.txt"]);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

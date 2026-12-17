@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -15,6 +22,7 @@ jobs:
   test:
     name: Test (Ubuntu only)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +50,12 @@ jobs:
       - name: Archive format regression tests
         run: node scripts/check-pack.mjs
 
+      - name: Hardening regression tests
+        run: node scripts/check-hardening.mjs
+
+      - name: npm test entry point
+        run: npm test
+
       - name: Compression profile tests
         run: |
           node scripts/check-compression-profile.mjs
@@ -49,16 +63,24 @@ jobs:
           node scripts/check-compression-roundtrip.mjs
 
   check:
-    name: Lint & Type Check
+    name: Lint & Type Check (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: ${{ matrix.node }}
           cache: 'npm'
       - run: npm ci
       - run: npx tsc --noEmit
+      - name: Audit npm dependencies
+        if: matrix.node == 22
+        run: npm audit --audit-level=high
 
   build-quick:
     name: Quick cross-platform build check

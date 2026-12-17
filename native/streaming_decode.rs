@@ -132,8 +132,8 @@ pub fn streaming_decode_selected_to_dir_encrypted_with_progress(
             if let Some(ref cb) = progress {
                 cb(10, 100, "decompressing");
             }
-            let mut decoder =
-                zstd::stream::Decoder::new(reader).map_err(|e| format!("zstd decoder: {}", e))?;
+            let mut decoder = zstd::stream::Decoder::new(reader.take(remaining_payload_len))
+                .map_err(|e| format!("zstd decoder: {}", e))?;
 
             let _ = decoder.window_log_max(31);
             read_rox1_and_unpack_with_progress(
@@ -147,37 +147,77 @@ pub fn streaming_decode_selected_to_dir_encrypted_with_progress(
         }
         0x03 => {
             let pass = passphrase.ok_or("Passphrase required for AES-CTR decryption")?;
+            // header(1) + salt(16) + iv(16) + hmac(32) minimum.
+            if payload_len < 65 {
+                return Err(format!("Invalid AES-CTR payload length {}", payload_len));
+            }
             let mut salt = [0u8; 16];
             let mut iv = [0u8; 16];
             let mut r = reader.take(remaining_payload_len);
-            r.read_exact(&mut salt)
-                .map_err(|e| format!("read salt: {}", e))?;
-            r.read_exact(&mut iv)
-                .map_err(|e| format!("read iv: {}", e))?;
+            r.read_exact(&mut salt).map_err(|e| format!("read salt: {}", e))?;
+            r.read_exact(&mut iv).map_err(|e| format!("read iv: {}", e))?;
 
-            let key = crate::crypto::derive_aes_ctr_key(pass, &salt);
-            let cipher = Aes256Ctr::new_from_slices(&key, &iv)
+            let encrypted_data_len = remaining_payload_len - 16 - 16 - 32;
+
+            // Authenticity first: spool the ciphertext through the HMAC
+            // verifier (decrypting into a temp file) and only extract after
+            // the tag checks out. Previously the trailer was never verified,
+            // so tampered ciphertext was extracted unchecked.
+            let mut header = Vec::with_capacity(33);
+            header.push(0x03);
+            header.extend_from_slice(&salt);
+            header.extend_from_slice(&iv);
+            let mut verifier = crate::crypto::StreamingHmacVerifier::new(pass, &salt, &header)
+                .map_err(|e| e.to_string())?;
+            let mut key = crate::crypto::derive_aes_ctr_key(pass, &salt);
+            let mut cipher = Aes256Ctr::new_from_slices(&key, &iv)
                 .map_err(|e| format!("AES-CTR init: {}", e))?;
+            key.fill(0);
 
-            let hmac_size = 32u64;
-            let encrypted_data_len = remaining_payload_len - 16 - 16 - hmac_size;
-            let ctr_reader = CtrDecryptReader::new(r.take(encrypted_data_len), cipher);
+            let spool = SpoolFile::create()?;
+            {
+                let mut writer = std::io::BufWriter::with_capacity(
+                    decode_writer_capacity(),
+                    spool.file()?,
+                );
+                let mut remaining = encrypted_data_len;
+                let mut buf = vec![0u8; decode_read_buffer_size()];
+                while remaining > 0 {
+                    let take = remaining.min(buf.len() as u64) as usize;
+                    r.read_exact(&mut buf[..take])
+                        .map_err(|e| format!("read ciphertext: {}", e))?;
+                    verifier.update(&buf[..take]);
+                    cipher.apply_keystream(&mut buf[..take]);
+                    writer.write_all(&buf[..take])
+                        .map_err(|e| format!("spool write: {}", e))?;
+                    remaining -= take as u64;
+                }
+                writer.flush().map_err(|e| format!("spool flush: {}", e))?;
+            }
+            let mut tag = [0u8; 32];
+            r.read_exact(&mut tag).map_err(|e| format!("read HMAC tag: {}", e))?;
+            verifier.verify(&tag).map_err(|e| e.to_string())?;
 
             if let Some(ref cb) = progress {
                 cb(10, 100, "decompressing");
             }
-            let mut decoder = zstd::stream::Decoder::new(ctr_reader)
+            let spool_reader = std::io::BufReader::with_capacity(
+                decode_read_buffer_size(),
+                spool.reopen()?,
+            );
+            let mut decoder = zstd::stream::Decoder::new(spool_reader)
                 .map_err(|e| format!("zstd decoder: {}", e))?;
-
             let _ = decoder.window_log_max(31);
-            read_rox1_and_unpack_with_progress(
+            let result = read_rox1_and_unpack_with_progress(
                 decoder,
                 out_dir,
                 files_opt,
                 progress,
                 total_expected,
                 payload_name.as_deref(),
-            )
+            );
+            drop(spool);
+            result
         }
         _ => Err(format!(
             "Unsupported encryption (enc=0x{:02x}) in streaming decode",
@@ -271,10 +311,8 @@ fn read_rox1_and_unpack_with_progress<R: Read>(
         return Ok(Vec::new());
     }
 
-    let dest = out_dir.join(&safe_name);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {}", e))?;
-    }
+    let dest = crate::packer::ensure_safe_dest(out_dir, Path::new(&safe_name))
+        .map_err(|e| e.to_string())?;
 
     let file = std::fs::File::create(&dest).map_err(|e| format!("create {:?}: {}", dest, e))?;
     let mut writer = std::io::BufWriter::with_capacity(decode_writer_capacity(), file);
@@ -293,10 +331,11 @@ fn read_rox1_and_unpack_with_progress<R: Read>(
         if n == 0 {
             break;
         }
+        written_bytes += n as u64;
+        crate::packer::check_extract_total(written_bytes).map_err(|e| e.to_string())?;
         writer
             .write_all(&buf[..n])
             .map_err(|e| format!("write legacy payload: {}", e))?;
-        written_bytes += n as u64;
 
         if let Some(ref cb) = progress {
             let pct = if total_expected > 0 {
@@ -335,10 +374,11 @@ fn sanitize_legacy_name(name: &str) -> String {
             _ => out.push(ch),
         }
     }
-    if out.is_empty() {
+    let trimmed = out.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
         "file".to_string()
     } else {
-        out
+        trimmed.to_string()
     }
 }
 
@@ -364,6 +404,9 @@ fn parse_png_metadata(file: &mut File) -> Result<(usize, usize, Vec<(u64, u64)>,
         }
 
         let chunk_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        if chunk_len > 0x7fff_ffff {
+            return Err(format!("invalid PNG chunk length {}", chunk_len));
+        }
         let chunk_type = &header[4..8];
         let chunk_data_start = file
             .stream_position()
@@ -390,10 +433,15 @@ fn parse_png_metadata(file: &mut File) -> Result<(usize, usize, Vec<(u64, u64)>,
             file.seek(SeekFrom::Current(chunk_len as i64))
                 .map_err(|e| format!("seek IDAT: {}", e))?;
         } else if chunk_type == b"rXFL" {
-            let json_len = usize::try_from(chunk_len).map_err(|_| "rXFL too large".to_string())?;
-            let mut json = vec![0u8; json_len];
-            file.read_exact(&mut json)
+            if chunk_len > 512 * 1024 * 1024 {
+                return Err(format!("rXFL chunk too large: {}", chunk_len));
+            }
+            let mut json = Vec::with_capacity((chunk_len as usize).min(64 * 1024 * 1024));
+            let copied = std::io::copy(&mut std::io::Read::by_ref(file).take(chunk_len), &mut json)
                 .map_err(|e| format!("read rXFL: {}", e))?;
+            if copied != chunk_len {
+                return Err("truncated rXFL chunk".to_string());
+            }
             total_expected = parse_rxfl_total_bytes(&json).unwrap_or(total_expected);
         } else if chunk_type == b"IEND" {
             break;
@@ -408,6 +456,15 @@ fn parse_png_metadata(file: &mut File) -> Result<(usize, usize, Vec<(u64, u64)>,
 
     if width == 0 || height == 0 {
         return Err("IHDR not found".into());
+    }
+    let max_dim = std::env::var("ROX_MAX_IMAGE_DIMENSION").ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1_000_000);
+    if width > max_dim || height > max_dim {
+        return Err(format!(
+            "PNG dimensions {}x{} exceed limit {} (ROX_MAX_IMAGE_DIMENSION)",
+            width, height, max_dim
+        ));
     }
     if idat_ranges.is_empty() {
         return Err("IDAT not found".into());
@@ -426,55 +483,6 @@ fn parse_rxfl_total_bytes(json_bytes: &[u8]) -> Option<u64> {
         );
     }
     None
-}
-
-fn extract_window_log_from_png(png_path: &Path, width: usize, height: usize, idat_ranges: &[(u64, u64)]) -> Option<u32> {
-    let file = File::open(png_path).ok()?;
-    let idat_reader = IdatRangeReader::new(file, idat_ranges.to_vec()).ok()?;
-    let zlib_decoder = ZlibDecoder::new(idat_reader);
-    let mut reader = ScanlinePixelReader::new(zlib_decoder, width, height);
-
-    let total_bytes = width * height * 3;
-    let tail_size = 12usize;
-    let skip_size = total_bytes.saturating_sub(tail_size);
-
-    let mut skip_buf = vec![0u8; 65536];
-    let mut remaining = skip_size;
-    while remaining > 0 {
-        let to_read = remaining.min(skip_buf.len());
-        if reader.read(&mut skip_buf[..to_read]).ok()? == 0 { break; }
-        remaining -= to_read;
-    }
-
-    let mut tail = vec![0u8; tail_size];
-    reader.read_exact(&mut tail).ok()?;
-
-    let marker_end = [0u8, 0, 255, 0, 255, 0, 255, 0, 0];
-
-    if tail.len() >= 12 {
-
-        if tail[3..12] == marker_end {
-            let window_log = tail[0] as u32;
-
-            if window_log >= 10 && window_log <= 31 {
-                return Some(window_log);
-            }
-        }
-
-        for i in 0..=(tail.len() - 9) {
-            if i + 9 <= tail.len() && tail[i..i+9] == marker_end {
-
-                if i >= 3 {
-                    let window_log = tail[i-3] as u32;
-                    if window_log >= 10 && window_log <= 31 {
-                        return Some(window_log);
-                    }
-                }
-            }
-        }
-    }
-
-    Some(31)
 }
 
 struct IdatRangeReader {
@@ -590,7 +598,7 @@ impl<R: Read> ScanlinePixelReader<R> {
         Self {
             reader: std::io::BufReader::with_capacity(2 * 1024 * 1024, reader),
             height,
-            row_bytes: width * 3,
+            row_bytes: width.saturating_mul(3),
             current_row: 0,
             col_in_row: 0,
             scanline_filter_pending: true,
@@ -636,151 +644,49 @@ impl<R: Read> Read for ScanlinePixelReader<R> {
     }
 }
 
-struct CtrDecryptReader<R: Read> {
-    inner: R,
-    cipher: Aes256Ctr,
+/// Temp file holding decrypted (still zstd-compressed) payload while its
+/// HMAC is verified. Deleted on drop.
+struct SpoolFile {
+    path: std::path::PathBuf,
 }
 
-impl<R: Read> CtrDecryptReader<R> {
-    fn new(inner: R, cipher: Aes256Ctr) -> Self {
-        Self { inner, cipher }
-    }
-}
-
-impl<R: Read> Read for CtrDecryptReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.cipher.apply_keystream(&mut buf[..n]);
-        }
-        Ok(n)
-    }
-}
-
-fn tar_unpack_from_reader_with_progress<R: Read>(
-    reader: R,
-    output_dir: &Path,
-    files_opt: Option<&[String]>,
-    progress: Option<DecodeProgressCallback>,
-    total_expected: u64,
-) -> Result<Vec<String>, String> {
-    let buf_reader = std::io::BufReader::with_capacity(decode_read_buffer_size().max(8 * 1024 * 1024), reader);
-    let mut archive = tar::Archive::new(buf_reader);
-    let mut written = Vec::new();
-    let mut created_dirs = std::collections::HashSet::new();
-    let mut bytes_extracted: u64 = 0;
-    let mut last_pct: u64 = 10;
-    let files_filter: Option<std::collections::HashSet<&str>> =
-        files_opt.map(|files| files.iter().map(|file| file.as_str()).collect());
-    let mut remaining = files_filter
-        .as_ref()
-        .map(|files| files.len())
-        .unwrap_or(usize::MAX);
-
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("tar entries: {}", e))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("tar entry: {}", e))?;
-        let entry_size = entry.size();
-        let path = entry
-            .path()
-            .map_err(|e| format!("tar path: {}", e))?
-            .to_path_buf();
-        let logical_path = path.to_string_lossy().replace('\\', "/");
-        let should_write = files_filter
-            .as_ref()
-            .map(|files| files.contains(logical_path.as_str()))
-            .unwrap_or(true);
-
-        let mut safe = std::path::PathBuf::new();
-        for comp in path.components() {
-            if let std::path::Component::Normal(osstr) = comp {
-                safe.push(osstr);
-            }
-        }
-        if safe.as_os_str().is_empty() {
-            continue;
-        }
-
-        if !should_write {
-            std::io::copy(&mut entry, &mut std::io::sink())
-                .map_err(|e| format!("skip {:?}: {}", safe, e))?;
-            bytes_extracted += entry_size;
-            if let Some(ref cb) = progress {
-                let pct = if total_expected > 0 {
-                    10 + (bytes_extracted * 89 / total_expected).min(89)
-                } else {
-                    (10 + (bytes_extracted / (1024 * 1024))).min(99)
-                };
-                if pct > last_pct {
-                    last_pct = pct;
-                    cb(pct, 100, "extracting");
+impl SpoolFile {
+    fn create() -> Result<Self, String> {
+        use rand::RngCore;
+        for _ in 0..16 {
+            let mut nonce = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut nonce);
+            let path = std::env::temp_dir().join(format!(
+                "roxify-spool-{}-{}",
+                std::process::id(),
+                u64::from_le_bytes(nonce)
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(Self { path });
                 }
-            }
-            continue;
-        }
-
-        let dest = output_dir.join(&safe);
-        if let Some(parent) = dest.parent() {
-            if created_dirs.insert(parent.to_path_buf()) {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create spool file: {}", e)),
             }
         }
-
-if cfg!(target_os = "windows") && entry_size > 1024 * 1024 {
-            let mut temp_buffer = vec![0u8; 8 * 1024 * 1024];
-            let mut file = std::fs::File::create(&dest).map_err(|e| format!("create {:?}: {}", dest, e))?;
-            let mut copied = 0u64;
-            while copied < entry_size {
-                let to_read = (entry_size - copied).min(temp_buffer.len() as u64) as usize;
-                let read_bytes = entry.read(&mut temp_buffer[..to_read])
-                    .map_err(|e| format!("read {:?}: {}", dest, e))?;
-                if read_bytes == 0 { break; }
-                file.write_all(&temp_buffer[..read_bytes])
-                    .map_err(|e| format!("write {:?}: {}", dest, e))?;
-                copied += read_bytes as u64;
-            }
-            crate::io_advice::sync_and_drop(&file, entry_size);
-        } else {
-            let max_buf = decode_writer_capacity();
-            let buffer_size = (entry_size as usize).min(max_buf).max(256 * 1024);
-            let mut f = std::io::BufWriter::with_capacity(
-                buffer_size,
-                std::fs::File::create(&dest).map_err(|e| format!("create {:?}: {}", dest, e))?,
-            );
-            std::io::copy(&mut entry, &mut f).map_err(|e| format!("write {:?}: {}", dest, e))?;
-            let file = f.into_inner().map_err(|e| format!("flush {:?}: {}", dest, e.error()))?;
-            crate::io_advice::sync_and_drop(&file, entry_size);
-        }
-        written.push(safe.to_string_lossy().to_string());
-        if files_filter.is_some() {
-            remaining = remaining.saturating_sub(1);
-        }
-
-        bytes_extracted += entry_size;
-        if let Some(ref cb) = progress {
-            let pct = if total_expected > 0 {
-                10 + (bytes_extracted * 89 / total_expected).min(89)
-            } else {
-                (10 + (bytes_extracted / (1024 * 1024))).min(99)
-            };
-            if pct > last_pct {
-                last_pct = pct;
-                cb(pct, 100, "extracting");
-            }
-        }
-        if remaining == 0 {
-            break;
-        }
+        Err("could not create spool file".to_string())
     }
 
-    if let Some(ref cb) = progress {
-        cb(99, 100, "finishing");
+    fn file(&self) -> Result<File, String> {
+        std::fs::OpenOptions::new().write(true).open(&self.path)
+            .map_err(|e| format!("open spool file: {}", e))
     }
 
-    Ok(written)
+    fn reopen(&self) -> Result<File, String> {
+        File::open(&self.path).map_err(|e| format!("reopen spool file: {}", e))
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]
